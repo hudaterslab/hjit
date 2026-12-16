@@ -513,10 +513,10 @@ def load_system_config():
         # max_kbps: 비트레이트 상한(0 = 없음). 관제 서버는 21MB 영상을 413(너무 큼)으로 거절합니다(17MB는 통과).
         # 2000이면 60초 영상이 약 15MB를 넘지 않고, 단순한 화면은 상한에 닿지 않아 그대로입니다.
         "video_record": {"codec": "h264", "preset": "ultrafast", "crf": 26, "max_parallel": 1, "max_kbps": 2000},
-        # 화면(GUI) 모드를 설정으로 켭니다(--gui와 같음). display에 ":0"을 넣으면 서비스(ExecStart, 고치려면 sudo)를
-        # 그대로 두고 그 화면에 Monitor 창을 띄웁니다. 그 화면에 못 붙으면 화면 없이 돕니다. 비우면 꺼짐(11/29).
+        # 화면(GUI) 모드를 설정으로 켭니다(--gui와 같음). display ":0"(12/10 사용자: 기본 GUI)이면 서비스(ExecStart, 고치려면
+        # sudo)를 그대로 두고 그 화면에 Monitor 창을 띄웁니다. 그 화면에 못 붙으면 화면 없이 돕니다. 비우면 꺼짐(11/29).
         # xauthority가 비면 ~/.Xauthority.
-        "gui": {"display": "", "xauthority": ""},
+        "gui": {"display": ":0", "xauthority": ""},
         "OUTPUT_RETENTION_DAYS": 14,
         "OUTPUT_CLEANUP_INTERVAL_SEC": 86400,
         "INTERACTIVE_INPUT_GUARD_SEC": 0.35,

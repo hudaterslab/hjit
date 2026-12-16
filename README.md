@@ -37,10 +37,13 @@ bash install_hjit.sh
 - 카메라 주소는 `cameras.csv`에 한 줄에 하나씩 적습니다. 줄 순서가 관제의 cctv 번호(1, 2, 3...)입니다.
 - 카메라를 바꾼 뒤에는 `bash install_hjit.sh --config-only`로 cctv 번호를 다시 맞춥니다.
 - `cameras.json`이 없으면 자동 실행 서비스가 시작하지 않습니다. 먼저 화면으로 한 번 실행해 설정 마법사(이벤트 고르기, ROI 그리기)를 마칩니다.
+- 재설치 시 이미 설치된 Python 패키지와 버전이 일치하는 NPU 펌웨어는 건너뜁니다. NumPy는 1.26.4로 맞춥니다.
+- `bash download.sh`는 중단된 모델 다운로드를 이어 받습니다. SHA-256을 확인한 뒤 기존 모델을 날짜별로 백업하고 교체합니다. 끝날 때 설정에 지정된 모델이 없으면 경고합니다.
+- 평택과 인천의 TOPDOWN 기본 파일명은 모두 `topdown.dxnn`입니다. 시작 로그의 `[MODEL] topdown 클래스`에서 9개와 13개를 구분합니다. 13클래스로 교체할 때 기존 `model_confidences.TOPDOWN`에 `GRAB_SPREADER_20FT`, `GRAB_SPREADER_40FT`, `GRAB_SPREADER_TWIN`이 없으면 `SPREADER`와 같은 점수로 추가합니다. `FLOOR_CONE_GROUP`은 제외합니다.
 
 ## 실행
 
-설치가 끝나면 부팅 때마다 화면 없이 자동으로 실행됩니다(`port_cctv_ai.service`).
+부팅 시 `port_cctv_ai.service`가 화면 준비를 최대 90초 기다립니다. 새 설정의 `gui.display` 기본값은 `:0`입니다. 연결할 화면이 없으면 화면 없이 실행합니다. 기존 `system_config.json`에서 이 값이 빈 문자열이면 화면 없이 실행하므로, 자동으로 Monitor 창을 띄우려면 `":0"`으로 바꿉니다.
 
 ```bash
 systemctl status port_cctv_ai        # 상태

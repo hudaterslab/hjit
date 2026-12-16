@@ -10,7 +10,7 @@
 #   1. xrdp 제거: 실제 화면과 다른 세션을 따로 만들어, GUI 프로그램 화면과 어긋나고 VNC 화면 공유와 겹칩니다.
 #   2. 자동 로그인(SDDM): 모니터 없이도 실제 화면(:0)이 떠서 GUI 프로그램과 VNC가 동작합니다.
 #   3. Tailscale 설치·로그인: 원격 접속용 사설망(100.x 주소).
-#   4. 절전·화면 꺼짐 막기, 모니터가 없으면 화면을 1920x1080으로(그대로 두면 1024x768로 떠서 GUI가 잘림).
+#   4. 절전·화면 꺼짐·화면보호기 막기, 모니터가 없으면 화면을 1920x1080으로(그대로 두면 1024x768로 떠서 GUI가 잘림).
 #   5. VNC(x11vnc): 실제 화면 :0을 5900번으로 공유하는 시스템 서비스(remote-x11vnc.service).
 #      로그인 시작 프로그램이 아니라 서비스라서 부팅 때 켜지고, 죽으면 3초 뒤 다시 켭니다.
 #      기본은 Tailscale 주소에만 엽니다(1분 안에 주소를 못 찾으면 모든 네트워크).
@@ -120,7 +120,7 @@ TAILSCALE_IP=$(tailscale ip -4 2> /dev/null | head -n 1)
 echo "-> Tailscale 주소: ${TAILSCALE_IP:-(없음)}"
 
 echo "-----------------------------------------------------"
-echo " 5. 절전·화면 꺼짐 막기, 모니터 없을 때 화면 크기"
+echo " 5. 절전·화면 꺼짐·화면보호기 막기, 모니터 없을 때 화면 크기"
 echo "-----------------------------------------------------"
 sudo systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target > /dev/null 2>&1
 mkdir -p "$BIN_DIR" "$AUTOSTART_DIR"
@@ -165,7 +165,37 @@ Name=Set VNC Resolution
 Exec=$BIN_DIR/set-vnc-resolution
 Terminal=false
 EOF
-echo "-> 절전 끔, 로그인 때 화면 꺼짐 끄기·화면 크기($VNC_RESOLUTION, 모니터 없을 때) 등록"
+
+# LXQt가 로그인 스크립트보다 늦게 화면보호기를 실행해도 켜지지 않게 합니다.
+# 기존 설정에서 해당 섹션의 키만 바꿉니다. 섹션이나 키가 없으면 만듭니다.
+set_lxqt_key() {
+    local file="$1" section="$2" key="$3" value="$4"
+    if ! grep -Fqx "[$section]" "$file" 2>/dev/null; then
+        printf '\n[%s]\n' "$section" >> "$file"
+    fi
+    sed -i "/^\\[$section\\]$/,/^\\[/ {
+        /^[[:space:]]*$key[[:space:]]*=/d
+        /^\\[$section\\]$/a $key=$value
+    }" "$file"
+}
+
+XS_DESKTOP="lxqt-xscreensaver-autostart.desktop"
+if [ ! -f "$AUTOSTART_DIR/$XS_DESKTOP" ] && [ -f "/etc/xdg/autostart/$XS_DESKTOP" ]; then
+    cp "/etc/xdg/autostart/$XS_DESKTOP" "$AUTOSTART_DIR/"
+fi
+if [ -f "$AUTOSTART_DIR/$XS_DESKTOP" ]; then
+    set_lxqt_key "$AUTOSTART_DIR/$XS_DESKTOP" "Desktop Entry" Hidden true
+fi
+XS_CONF="$USER_HOME/.xscreensaver"
+if [ -s "$XS_CONF" ]; then
+    sed -i -E '1i mode: off\nlock: False
+        /^[[:space:]]*(mode|lock)[[:space:]]*:/d' "$XS_CONF"
+else
+    printf 'mode: off\nlock: False\n' > "$XS_CONF"
+fi
+mkdir -p "$USER_HOME/.config/lxqt"
+set_lxqt_key "$USER_HOME/.config/lxqt/lxqt-powermanagement.conf" General enableIdlenessWatcher false
+echo "-> 절전·화면보호기·LXQt 유휴 감시 끔, 로그인 때 화면 꺼짐 끄기·화면 크기($VNC_RESOLUTION, 모니터 없을 때) 등록"
 
 echo "-----------------------------------------------------"
 echo " 6. VNC 비밀번호"
