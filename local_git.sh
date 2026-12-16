@@ -1,8 +1,8 @@
 #!/bin/bash
 # 인터넷이 없는 인천 1~5호기 단말기에 코드·음성·모델을 넣는 스크립트. 인터넷이 되는 과속 단말기에서 실행합니다.
-#   bash local_git.sh                : GitLab의 최신 main과 모델을 받아 1호기의 ~/hjit에 넣습니다.
-#   bash local_git.sh 1 2            : 1호기와 2호기에 넣습니다.
-#   bash local_git.sh --code-only 1  : 모델은 빼고 코드와 음성만 넣습니다.
+#   bash local_git.sh                : GitLab의 최신 main과 모델을 받아 1~5호기의 ~/hjit에 넣습니다. 연결되지 않는 호기는 건너뜁니다.
+#   bash local_git.sh 1 2            : 1호기와 2호기에만 넣습니다.
+#   bash local_git.sh --code-only    : 모델은 빼고 코드와 음성만 넣습니다.
 # 이미 같은 코드·모델은 다시 보내지 않으므로, 코드만 고쳤을 때도 똑같이 실행하면 됩니다.
 # 과속 단말기의 ~/hjit(실행 중인 프로그램)는 건드리지 않습니다. 받은 코드는 ~/hjit_relay에 따로 둡니다.
 # 단말기의 설정(cameras.json 등)과 이벤트 기록은 저장소에 없는 파일이라 그대로 남습니다.
@@ -25,6 +25,11 @@ usage() {
 # 1호기 172.16.69.16, 2호기 172.16.69.26 ... 5호기 172.16.69.56
 device_ip() {
     echo "172.16.69.${1}6"
+}
+
+# 단말기의 SSH 포트가 열려 있는지 봅니다(비밀번호를 묻지 않음). $1=호기
+is_reachable() {
+    timeout 5 bash -c "exec 3<>/dev/tcp/$(device_ip "$1")/22" 2> /dev/null
 }
 
 # GitLab의 최신 main을 ~/hjit_relay에 받습니다.
@@ -144,8 +149,8 @@ EOF
 }
 
 main() {
-    local models=1 arg n target
-    local ok=() failed=()
+    local models=1 all=0 arg n target
+    local ok=() failed=() skipped=()
     for arg in "$@"; do
         case "$arg" in
             --code-only) models=0 ;;
@@ -154,7 +159,10 @@ main() {
             *) echo "❌ 알 수 없는 값: $arg (호기는 1~5)"; echo; usage; return 1 ;;
         esac
     done
-    [ ${#DEVICES[@]} -eq 0 ] && DEVICES=(1)
+    if [ ${#DEVICES[@]} -eq 0 ]; then
+        DEVICES=(1 2 3 4 5)
+        all=1
+    fi
 
     update_relay || { echo "❌ GitLab에서 코드를 받지 못했습니다. 단말기는 바꾸지 않았습니다."; return 1; }
     if [ $models -eq 1 ]; then
@@ -169,6 +177,17 @@ main() {
     for n in "${DEVICES[@]}"; do
         target="$DEVICE_USER@$(device_ip "$n")"
         echo "-> ${n}호기($(device_ip "$n"))에 넣습니다."
+        if ! is_reachable "$n"; then
+            # 호기를 직접 적었으면 실패로, 전부 보낼 때는 건너뜀으로 봅니다(3~5호기처럼 아직 설치 안 된 단말기).
+            if [ $all -eq 1 ]; then
+                echo "   연결되지 않아 건너뜁니다."
+                skipped+=("${n}호기")
+            else
+                echo "   ❌ 연결되지 않습니다. 전원과 네트워크를 확인하세요."
+                failed+=("${n}호기")
+            fi
+            continue
+        fi
         if send_code "$target" && { [ $models -eq 0 ] || send_models "$target"; }; then
             check_libraries "$target"
             ok+=("${n}호기")
@@ -180,10 +199,13 @@ main() {
 
     echo "-----------------------------------------------------"
     [ ${#ok[@]} -gt 0 ] && echo " ✅ 완료: ${ok[*]} (프로그램을 다시 켜야 새 코드가 적용됩니다)"
+    [ ${#skipped[@]} -gt 0 ] && echo " ⏭️ 연결 안 돼 건너뜀: ${skipped[*]}"
     if [ ${#failed[@]} -gt 0 ]; then
         echo " ❌ 실패: ${failed[*]}"
         return 1
     fi
+    # 하나도 넣지 못했으면 실패입니다.
+    [ ${#ok[@]} -gt 0 ]
 }
 
 # 실행 중에 이 파일이 새 버전으로 바뀌어도 문제없도록, 끝까지 읽은 뒤 시작합니다.

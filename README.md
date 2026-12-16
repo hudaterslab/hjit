@@ -55,8 +55,8 @@ git clone http://100.123.1.173/hudaters_lab1/hjit.git ~/hjit_relay
 GitLab에 올린 뒤에는 이것만 실행합니다. 최신 코드는 스크립트가 받으므로 다시 clone하지 않습니다. 코드만 고쳤을 때도 같고, 이미 같은 모델은 다시 보내지 않습니다.
 
 ```bash
-bash ~/hjit_relay/local_git.sh              # 1호기
-bash ~/hjit_relay/local_git.sh 1 2          # 1·2호기
+bash ~/hjit_relay/local_git.sh              # 1~5호기 전부(연결되지 않는 호기는 건너뜀)
+bash ~/hjit_relay/local_git.sh 1 2          # 1·2호기에만
 bash ~/hjit_relay/local_git.sh --code-only  # 모델은 빼고 코드와 음성만
 ```
 
