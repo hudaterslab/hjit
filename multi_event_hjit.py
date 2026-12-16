@@ -15,18 +15,25 @@ MSE_MAX_LINE = 262144
 RADAR_MSE_WORKER_FLAG = '--radar-mse-worker'
 
 
-def mse_client_ids(smart_access_config_path):
-    """SDK 설정(smart_access_config.json)의 config_path에 있는 routing_table.json에서 MSE 레이더 client_id 목록을 읽습니다.
-    못 읽거나 없으면 [MSE_CLIENT_ID]."""
+def mse_routing_clients(smart_access_config_path):
+    """SDK 설정(smart_access_config.json)의 config_path에 있는 routing_table.json의 MSE 레이더 client 목록(못 읽으면 [])."""
     import json
     try:
         with open(smart_access_config_path, encoding='utf-8') as f:
             cfg_dir = json.load(f).get('config_path') or os.path.dirname(os.path.abspath(smart_access_config_path))
         with open(os.path.join(cfg_dir, 'routing_table.json'), encoding='utf-8') as f:
             clients = json.load(f).get('clients') or []
-        ids = [int(c['client_id']) for c in clients
-               if c.get('user_interface_name', MSE_INTERFACE_NAME) == MSE_INTERFACE_NAME and 'client_id' in c]
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return [c for c in clients
+                if c.get('user_interface_name', MSE_INTERFACE_NAME) == MSE_INTERFACE_NAME and 'client_id' in c]
+    except (OSError, ValueError, TypeError, AttributeError):
+        return []
+
+
+def mse_client_ids(smart_access_config_path):
+    """routing_table.json의 MSE 레이더 client_id 목록. 못 읽거나 없으면 [MSE_CLIENT_ID]."""
+    try:
+        ids = [int(c['client_id']) for c in mse_routing_clients(smart_access_config_path)]
+    except (ValueError, TypeError):
         ids = []
     return list(dict.fromkeys(ids)) or [MSE_CLIENT_ID]
 
@@ -606,9 +613,25 @@ def box_overlaps_polygon(box, contour):
 # 과속 카메라 메인 검출에서 화면 넓이의 이 비율을 넘는 박스는 비·적외선 노이즈로 보고 버립니다.
 # 가까이 온 트럭은 화면 절반을 넘으므로(번호판이 가장 커질 때) 0.9로 둡니다.
 SPEEDING_MAX_BOX_AREA_FRAC = 0.9
+# 화면 위아래를 꽉 채운 큰 container 상자는 가짜로 보고 버립니다(2026-12-08). 비·안개 낀 날 빈 야드와 젖은 바닥을
+# 통째로 container(점수 0.50~0.84)로 잡았고, 레이더 점이 이 상자에 붙으면 과속이 관제로 안 갑니다.
+# 진짜 컨테이너는 카메라 바로 앞을 지나도 화면 아래쪽에만 걸려 위 끝까지 닿지 않습니다(cam107 11/24~12/8 기록 기준).
+# 넓이가 화면의 이 비율 이상이고, 위·아래 끝이 화면 끝에서 화면 높이의 EDGE 비율 안이면 버립니다.
+SPEEDING_FAKE_CONTAINER_AREA_FRAC = 0.4
+SPEEDING_FAKE_CONTAINER_EDGE_FRAC = 0.03
 
 
-def filter_speed_main_detections(raw_dets, max_area_threshold):
+def is_fake_full_height_container(d, frame_h, frame_w):
+    """화면 위아래를 꽉 채운 큰 container 상자(가짜)인지 봅니다. d = [x1, y1, x2, y2, score, class_id]."""
+    if int(d[5]) != ID_CONTAINER:
+        return False
+    x1, y1, x2, y2 = (float(v) for v in d[:4])
+    edge = frame_h * SPEEDING_FAKE_CONTAINER_EDGE_FRAC
+    return ((x2 - x1) * (y2 - y1) >= frame_h * frame_w * SPEEDING_FAKE_CONTAINER_AREA_FRAC
+            and y1 <= edge and y2 >= frame_h - edge)
+
+
+def filter_speed_main_detections(raw_dets, max_area_threshold, frame_h=None, frame_w=None):
     """과속 카메라 메인 모델 검출에서 승용차·트럭·야드트럭, 컨테이너·리치스태커, 사람·하반신만 남깁니다(plate는 버림).
     점수 기준(model_confidences.MAIN_V2
     클래스별)은 infer가 이미 걸렀습니다."""
@@ -616,6 +639,8 @@ def filter_speed_main_detections(raw_dets, max_area_threshold):
     for d in raw_dets:
         # BBox 면적이 max_area_threshold(화면의 SPEEDING_MAX_BOX_AREA_FRAC)를 넘는 거대 객체(비/IR 노이즈 등) 차단
         if (float(d[2]) - float(d[0])) * (float(d[3]) - float(d[1])) > max_area_threshold:
+            continue
+        if frame_h and frame_w and is_fake_full_height_container(d, frame_h, frame_w):
             continue
         if int(d[5]) in (ID_G_PERSON, ID_PERSON_LOW, *TARGET_VEHICLES, *SPEEDING_EXCLUDED_CLASSES):
             rows.append(d)
@@ -780,7 +805,63 @@ queue_handler = QueueHandler(log_queue)
 queue_handler.setLevel(logging.DEBUG)
 logger.addHandler(queue_handler)
 
-LOG_LISTENER = QueueListener(log_queue, file_handler, stream_handler, respect_handler_level=True)
+# 레이더 전용 로그 폴더(CCTV_EVENT_ALERT/radar_logs). 보관 정리는 이벤트 산출물과 같이 됩니다.
+RADAR_LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(LOG_DIR)), "radar_logs")
+
+
+class RadarLogFile:
+    """radar_logs/<prefix>_YYYYMMDD.log에 한 줄씩 덧붙입니다(날짜가 바뀌면 새 파일).
+    쓰기 실패는 호출한 쪽으로 올리지 않고(레이더 수신·로깅이 멈추면 안 됨) 표준 오류에 한 번만 알립니다."""
+
+    def __init__(self, prefix):
+        self.prefix = prefix
+        self._lock = threading.Lock()
+        self._day = None
+        self._file = None
+        self._failed = False
+
+    def write(self, line, now=None):
+        now = now or datetime.datetime.now()
+        try:
+            with self._lock:
+                day = now.strftime("%Y%m%d")
+                if self._file is None or day != self._day:
+                    if self._file is not None:
+                        self._file.close()
+                        self._file = None
+                    os.makedirs(RADAR_LOG_DIR, exist_ok=True)
+                    self._file = open(os.path.join(RADAR_LOG_DIR, f"{self.prefix}_{day}.log"), "a",
+                                      encoding="utf-8", buffering=1)
+                    self._day = day
+                self._file.write(line + "\n")
+                self._failed = False
+        except Exception as error:
+            if not self._failed:
+                self._failed = True
+                print(f"[RadarLog] {self.prefix} 로그 쓰기 실패: {error}", file=sys.stderr)
+
+
+class RadarLogHandler(logging.Handler):
+    """레이더 관련 로그 줄([Radar]·[RADAR ...])을 radar_logs/radar_events_YYYYMMDD.log에도 남깁니다.
+    cctv 로그에는 그대로 남습니다."""
+
+    def __init__(self):
+        super().__init__(logging.DEBUG)
+        self._out = RadarLogFile("radar_events")
+
+    def emit(self, record):
+        try:
+            message = record.getMessage()
+            if "[Radar]" in message or "[RADAR" in message:
+                self._out.write(self.format(record))
+        except Exception:
+            pass
+
+
+radar_log_handler = RadarLogHandler()
+radar_log_handler.setFormatter(formatter)
+
+LOG_LISTENER = QueueListener(log_queue, file_handler, stream_handler, radar_log_handler, respect_handler_level=True)
 LOG_LISTENER.start()
 
 def graceful_shutdown():
@@ -843,6 +924,8 @@ def run_output_retention_cleanup(retention_days):
     """이벤트 산출물(사진·영상·기록)과 실행 로그를 보관 기간만큼만 남깁니다."""
     cleanup_old_files(EVENT_ROOT_DIR, retention_days, "이벤트 산출물")
     cleanup_old_files(LOG_DIR, retention_days, "실행 로그")
+    if not os.path.abspath(RADAR_LOG_DIR).startswith(os.path.abspath(EVENT_ROOT_DIR) + os.sep):
+        cleanup_old_files(RADAR_LOG_DIR, retention_days, "레이더 로그")
 
 # ==========================================
 # [3] 딥엑스 NPU 엔진 및 환경변수 설정
@@ -2860,6 +2943,64 @@ class BaseEventDetector:
 # ==========================================
 # Object SpeedAbsolute는 이미 m/s 단위 절대 속도이며 raw Doppler가 아닙니다.
 MSE_LOGGER = logging.getLogger("CCTV_SYSTEM.radar_mse")
+RADAR_WATCH_SEC = 5.0             # 레이더별 끊김 확인 주기(초)
+RADAR_SILENT_SEC = 10.0           # 이만큼 프레임이 없으면 끊김(레이더는 초당 약 8번 보냄)
+RADAR_SILENT_REPEAT_SEC = 600.0   # 끊긴 동안 경고 로그를 다시 남기는 간격(초)
+RADAR_LOG_EMPTY_REPEAT_SEC = 60.0  # 물체가 없는 동안 "객체없음"을 다시 남기는 간격(초)
+RADAR_VALUE_LOG = RadarLogFile("radar_values")
+
+
+def radar_value_line(client_id, text):
+    """radar_logs/radar_values_YYYYMMDD.log 한 줄: 시각 | 레이더 번호 | 내용."""
+    now = datetime.datetime.now()
+    RADAR_VALUE_LOG.write("%s | %s | %s" % (now.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3], client_id, text), now)
+
+
+RADAR_STATUS_PATH = '/dev/shm/hjit_radar_status.json'  # 레이더별 상태. hjit-host-monitor가 읽어 SigNoz로 보냅니다(/home은 못 읽음).
+
+
+def radar_ping(ip):
+    """끊김 경고에 붙일 핑 1회 결과."""
+    if not ip:
+        return '확인 못 함(routing_table에 IP 없음)'
+    try:
+        ok = subprocess.run(['ping', '-c', '1', '-W', '1', ip], stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, timeout=5).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return '확인 못 함'
+    return '응답 있음(켜져 있는데 데이터를 안 보냄)' if ok else '응답 없음(전원·케이블·스위치 포트·IP 확인)'
+
+
+SPEAKER_PING_SEC = 60.0  # 현장 스피커 핑 확인 주기(초). 확인할 때마다 로그 한 줄을 남깁니다.
+
+
+def speaker_ping_watch():
+    """cameras.json의 ip_speaker마다 SPEAKER_PING_SEC 간격으로 핑 1회를 보내 결과를 일반 로그에 한 줄씩 남깁니다.
+    방송은 이벤트가 날 때만 하므로, 이벤트가 없는 동안 스피커가 꺼져도 로그로 알 수 있게 합니다.
+    핑은 전원·네트워크만 봅니다(소리가 실제로 나는지는 알 수 없음). cameras.json은 매번 다시 읽습니다."""
+    while True:
+        try:
+            with open(CONFIG_CAMERAS_FILE, 'r', encoding='utf-8') as f:
+                cams = json.load(f)
+            for key, conf in cams.items():
+                speaker = str((conf or {}).get("ip_speaker") or "").strip()
+                ip = speaker.split("@")[-1]   # "97@172.16.45.97"처럼 SIP 계정이 붙은 주소도 받습니다.
+                if not ip or speaker == SITE_SOUND_NONE:
+                    continue
+                try:
+                    ok = subprocess.run(['ping', '-c', '1', '-W', '1', ip], stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL, timeout=5).returncode == 0
+                except (OSError, subprocess.TimeoutExpired):
+                    ok = None
+                if ok:
+                    logger.info(f"[SPEAKER PING] CAM({key}) 스피커 {ip}: 핑 응답 있음")
+                elif ok is None:
+                    logger.warning(f"[SPEAKER PING] CAM({key}) 스피커 {ip}: 핑 확인 못 함")
+                else:
+                    logger.warning(f"[SPEAKER PING] CAM({key}) 스피커 {ip}: 핑 응답 없음(전원·케이블·스위치 포트·IP 확인)")
+        except Exception as e:
+            logger.error(f"[SPEAKER PING] 확인 실패: {e}")
+        time.sleep(SPEAKER_PING_SEC)
 
 
 def radar_unit_cfg(client_id):
@@ -2905,9 +3046,11 @@ class MseRadarHub:
         self.config_path = Path(config_path) if config_path else (
             Path(PROJECT_ROOT) / 'hardware_check/config/smart_access_config.json')
         self.client_ids = mse_client_ids(self.config_path)
+        self.client_ips = {str(c['client_id']): c.get('ip') for c in mse_routing_clients(self.config_path)}
         self._lock = threading.RLock()
         self._process = None
         self._thread = None
+        self._watch_thread = None
         self._closed = False
         self._error = None
         self._retry_at = 0.0
@@ -2962,6 +3105,9 @@ class MseRadarHub:
                                                 name='radar-mse-reader', daemon=True)
                 self._thread.start()
                 MSE_LOGGER.info('[Radar] real MSE input started; sensors=%s', self.client_ids)
+                if self._watch_thread is None:
+                    self._watch_thread = threading.Thread(target=self._watch, name='radar-silence-watch', daemon=True)
+                    self._watch_thread.start()
                 return True
             except Exception as error:
                 if process is not None:
@@ -2984,6 +3130,26 @@ class MseRadarHub:
     def error(self):
         with self._lock:
             return 'closed' if self._closed else self._error
+
+    def _watch(self):
+        """카메라가 쓰는 레이더마다 끊김·복구를 로그로 남기고(check_silence), 상태를 RADAR_STATUS_PATH에 씁니다.
+        워커는 다른 레이더 데이터로 살아 있으므로 한 대만 끊기면 여기서만 알 수 있습니다."""
+        write_failed = False
+        while not self._closed:
+            time.sleep(RADAR_WATCH_SEC)
+            try:
+                with self._lock:
+                    inputs = list(self._inputs.values())
+                radars = {str(r.client_id): r.check_silence(self.client_ips.get(str(r.client_id))) for r in inputs}
+                tmp = RADAR_STATUS_PATH + '.tmp'
+                with open(tmp, 'w', encoding='utf-8') as f:
+                    json.dump({'updated_unix': time.time(), 'radars': radars}, f)
+                os.replace(tmp, RADAR_STATUS_PATH)
+                write_failed = False
+            except Exception as error:
+                if not write_failed:  # 같은 실패를 5초마다 반복해 남기지 않습니다.
+                    MSE_LOGGER.error('[Radar] 끊김 감시 실패: %s', error)
+                write_failed = True
 
     def _accept(self, record):
         if record.get('kind') == 'error':
@@ -3058,6 +3224,15 @@ class MseRadarInput:
         self._frame_listeners = []
         self._history = deque(maxlen=64)  # 최근 레이더 프레임(약 8초). 화면 두 곳이 같은 프레임을 그리도록 시각으로 찾습니다.
         self._replay_frames = deque()     # 최근 REPLAY_KEEP_SEC 동안의 레이더 프레임(과속 재현 묶음 radar.jsonl용)
+        # 끊김 감시(check_silence)용. reset()에서 지우지 않아 워커가 다시 떠도 마지막 실제 수신부터 잽니다.
+        self._last_frame = None           # 마지막 프레임 도착(monotonic)
+        self._last_frame_unix = None
+        self._watch_since = time.monotonic()
+        self._silent_from = None          # 끊김 경고를 남긴 동안: 끊기기 시작한 시각(monotonic)
+        self._silent_logged = None
+        self._empty_since = None          # 값 로그(radar_values): 물체 없는 프레임이 이어지기 시작한 시각(monotonic)
+        self._empty_logged = None         # 마지막으로 "객체없음"을 남긴 시각
+        self._value_log_failed = False
 
     def add_frame_listener(self, listener):
         """레이더 프레임마다 listener({'timestamp_us','arrival','objects','client_id'})를 수신 스레드에서 호출합니다."""
@@ -3112,16 +3287,41 @@ class MseRadarInput:
             self._last_timestamp = stamp
             self._latest = {'timestamp_us': stamp, 'arrival': time.monotonic(), 'objects': objects,
                             'dropped': dropped, 'client_id': self.client_id}
+            self._last_frame, self._last_frame_unix = self._latest['arrival'], time.time()
             self._history.append(self._latest)
             self._replay_frames.append(self._latest)
             while self._replay_frames[0]['arrival'] < self._latest['arrival'] - self.REPLAY_KEEP_SEC:
                 self._replay_frames.popleft()
             latest, listeners = self._latest, list(self._frame_listeners)
+        try:
+            self._log_values(latest, rows)
+            self._value_log_failed = False
+        except Exception as error:
+            if not self._value_log_failed:  # 같은 실패를 프레임마다 남기지 않습니다.
+                MSE_LOGGER.error('[Radar] 값 로그 실패: %s', error)
+            self._value_log_failed = True
         for listener in listeners:
             try:
                 listener(latest)
             except Exception as error:
                 MSE_LOGGER.error('[Radar] frame listener failed: %s', error)
+
+    def _log_values(self, frame, rows):
+        """radar_logs/radar_values_*.log: 물체가 있는 프레임은 레이더가 보낸 값을 전부(status가 0이 아닌 것도) 남기고,
+        물체가 없으면 "객체없음"을 처음 한 번, 이후 RADAR_LOG_EMPTY_REPEAT_SEC마다 남깁니다."""
+        now = frame['arrival']
+        if rows:
+            self._empty_since = self._empty_logged = None
+            radar_value_line(self.client_id, "객체 %d개 | ts=%d | %s" % (len(rows), frame['timestamp_us'], " | ".join(
+                "R%d x=%.2f y=%.2f z=%.2f %.1fkm/h heading=%.3frad quality=%.2f status=%d" % (
+                    r['id'], r['x_m'], r['y_m'], r['z_m'], r['speed_mps'] * 3.6, r['heading_rad'], r['quality'],
+                    r['status']) for r in rows)))
+        elif self._empty_logged is None or now - self._empty_logged >= RADAR_LOG_EMPTY_REPEAT_SEC:
+            first = self._empty_since is None
+            if first:
+                self._empty_since = now
+            self._empty_logged = now
+            radar_value_line(self.client_id, "객체없음" if first else "객체없음 (%.0f초째)" % (now - self._empty_since))
 
     REPLAY_KEEP_SEC = 180.0  # 재현 묶음용 보관 시간(초): 판정 앞 구간 + 따라가기 최대 30초 + 원본 추출·번호판 읽기 대기보다 길게
 
@@ -3144,6 +3344,32 @@ class MseRadarInput:
                 return latest
             best = min(self._history, key=lambda f: abs(f['arrival'] - t_arrival))
             return best if abs(best['arrival'] - t_arrival) <= max_gap else None
+
+    def check_silence(self, ip=None):
+        """끊김 감시(MseRadarHub._watch): RADAR_SILENT_SEC 넘게 프레임이 없으면 경고(끊긴 동안 RADAR_SILENT_REPEAT_SEC마다),
+        다시 들어오면 복구 로그. 돌려주는 값은 상태 파일(SigNoz 전송)용입니다."""
+        now = time.monotonic()
+        with self._lock:
+            last, last_unix = self._last_frame, self._last_frame_unix
+        silent = now - (self._watch_since if last is None else last)
+        online = silent < RADAR_SILENT_SEC
+        if online and self._silent_logged is not None:
+            MSE_LOGGER.info('[Radar] 레이더 %s(%s) 데이터 다시 들어옴: 약 %.0f초 끊겼음',
+                            self.client_id, ip or '?', last - self._silent_from)
+            radar_value_line(self.client_id, "레이더 다시 들어옴: 약 %.0f초 끊겼음" % (last - self._silent_from))
+            self._silent_from = self._silent_logged = None
+        elif not online and (self._silent_logged is None or now - self._silent_logged >= RADAR_SILENT_REPEAT_SEC):
+            if self._silent_logged is None:
+                self._silent_from = now - silent
+            self._silent_logged = now
+            seen = (datetime.datetime.fromtimestamp(last_unix).strftime('%m-%d %H:%M:%S') if last_unix
+                    else '이번 실행에서 받은 적 없음')
+            ping = radar_ping(ip)
+            MSE_LOGGER.warning('[Radar] 레이더 %s(%s) 데이터 끊김: %.0f초째 프레임 없음, 마지막 수신 %s, 핑 %s',
+                               self.client_id, ip or '?', silent, seen, ping)
+            radar_value_line(self.client_id, "레이더 끊김: %.0f초째 프레임 없음, 마지막 수신 %s, 핑 %s" % (silent, seen, ping))
+            self._empty_since = self._empty_logged = None  # 다시 들어오면 "객체없음"을 새로 남깁니다.
+        return {'ip': ip, 'online': int(online), 'silent_sec': round(silent, 1), 'last_frame_unix': last_unix}
 
     def get_status_lines(self):
         """GUI 레이더 상태 줄: 상태(live·stale·waiting·error·closed), 최근 프레임 물체 수와 앞 3개의 속도."""
@@ -3863,17 +4089,26 @@ class RadarCameraCalibrationRecorder:
         with self._write_lock:
             self._file.write(json.dumps(record, ensure_ascii=False) + "\n")
 
+    @staticmethod
+    def _wall_time(t):
+        """부팅 뒤 지난 초(monotonic) t를 사람이 읽는 시각 글자("2026-12-08 10:15:32.123")로 바꿉니다.
+        보정 도구는 "t"만 쓰고, "time"은 사람이 보기 위한 것입니다."""
+        wall = time.time() - (time.monotonic() - float(t))
+        return datetime.datetime.fromtimestamp(wall).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
     def radar_hook(self, frame, objs):
         """objs: 설정 구역 안 레이더 객체(ROI 판정 구역 제한 없음). 한 개뿐인 프레임만 기록합니다."""
         if len(objs) == 1:
             obj = objs[0]
-            self._write({"type": "radar", "client_id": frame.get('client_id'), "t": frame['arrival'], "id": int(obj['id']),
+            self._write({"type": "radar", "time": self._wall_time(frame['arrival']),
+                         "client_id": frame.get('client_id'), "t": frame['arrival'], "id": int(obj['id']),
                          "x": float(obj['x_m']),
                          "y": float(obj['y_m']), "speed_kmh": float(obj['speed_kmh'])})
 
     def camera_obs(self, camera_key, t_cam, pts, track, shape):
         x1, y1, x2, y2 = (float(v) for v in track[:4])
-        self._write({"type": "camera", "cam": str(camera_key), "t": t_cam, "pts": pts, "tid": int(track[4]),
+        self._write({"type": "camera", "time": self._wall_time(t_cam),
+                     "cam": str(camera_key), "t": t_cam, "pts": pts, "tid": int(track[4]),
                      "box": [x1, y1, x2, y2], "uv": [(x1 + x2) / 2.0, y2], "shape": [int(shape[0]), int(shape[1])]})
 
 
@@ -13689,6 +13924,7 @@ def main():
     output_cleanup_interval_sec = float(SYS_CFG["OUTPUT_CLEANUP_INTERVAL_SEC"])
     last_output_cleanup_time = time.time()
     run_output_retention_cleanup(output_retention_days)
+    threading.Thread(target=speaker_ping_watch, name='speaker-ping-watch', daemon=True).start()
 
 
     def run_camera_inference(cam, fr, source_fr=None):
@@ -13701,7 +13937,8 @@ def main():
             # 과속은 메인 V2(speeding.dxnn) 하나에서 승용차·트럭·컨테이너·리치스태커·야드트럭을 모두 가져옵니다.
             # 점수 기준은 model_confidences.MAIN_V2(클래스별)이고 infer가 클래스마다 거릅니다.
             d_main_res = filter_speed_main_detections(event_models["MAIN_V2"].infer(fr),
-                                                      max_area_threshold=(h * w) * SPEEDING_MAX_BOX_AREA_FRAC)
+                                                      max_area_threshold=(h * w) * SPEEDING_MAX_BOX_AREA_FRAC,
+                                                      frame_h=h, frame_w=w)
         if any(name in cam.events for name in PERSON_TOPDOWN_EVENTS):
             # Backreach 감시 OFF이고 YT 양하 감시 중도 아닌 동안은 초당 idle_infer_fps장만 추론하고,
             # 그 사이 프레임은 직전 검출을 다시 씁니다(Camera.backreach_inference_due).
