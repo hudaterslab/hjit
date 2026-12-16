@@ -295,7 +295,8 @@ RECEIVER_EVENT_NAMES = {10: "QC_APRON_HDS", 11: "YT_HEAD_CRUSH", 12: "BACKREACH_
 
 # 관제 사이트(receiver.site): {사이트: (표시 이름, 기본 주소)}.
 # 관제 API 문서: <루트>/docs. 주소 뒤에 /img·/video·/roi/img·/health를 붙입니다. 주소는 마법사에서 고칠 수 있습니다.
-RECEIVER_SITES = {"hjit": ("HJIT(인천)", "http://100.105.106.40/hjit/receiver/api/v1/cctv")}
+# 기본 주소는 인천 서버의 현장 내부망 주소입니다(1~5호기는 인터넷·Tailscale이 없음, 12/16).
+RECEIVER_SITES = {"hjit": ("HJIT(인천)", "http://172.16.41.46/hjit/receiver/api/v1/cctv")}
 # 이벤트 영상(앞뒤 30초)을 관제로 보내는지(기본값). 영상은 단말에 그대로 남습니다.
 # 헬스체크 응답에 activeStreaming이 오면 그 값을 따릅니다(RECEIVER_ACTIVE_STREAMING, 11/26).
 RECEIVER_SEND_VIDEO = {"hjit": True}
