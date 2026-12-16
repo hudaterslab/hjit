@@ -11420,10 +11420,12 @@ class FrameReader:
         latency_ms = int(self.decode_cfg["gstreamer_latency_ms"] or 50)
         protocols = str(self.decode_cfg["gstreamer_protocols"] or "tcp").strip().lower()
 
+        # drop-on-latency는 끕니다(12/16): 켜면 latency보다 길게 몰려 온 패킷을 버려, 4K 키프레임(약 0.7MB)마다 그림이 깨졌습니다
+        # (1호기 1번 카메라 85초에 456개). TCP라 늦게 온 패킷도 순서대로 다 오고, 그림은 뒤의 1장짜리 대기 칸에서만 버립니다.
         cmd = [
             "gst-launch-1.0", "-q",
             "rtspsrc", f"location={self.url}", f"protocols={protocols}",
-            f"latency={latency_ms}", "drop-on-latency=true", "tcp-timeout=3000000",
+            f"latency={latency_ms}", "drop-on-latency=false", "tcp-timeout=3000000",
             "!", depay,
             "!", parser,
             "!", decoder
