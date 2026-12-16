@@ -190,14 +190,41 @@ YT_ZONE_PERSON_EVENT = "yt_zone_person"
 YT_EVENTS = (YT_HEAD_CRUSH_EVENT, YT_ZONE_PERSON_EVENT)
 # 사람 자리(엔진 결과 last_topdown_res·추적기 trk_topdown)를 쓰는 이벤트입니다.
 PERSON_TOPDOWN_EVENTS = (BACKREACH_EVENT, *YT_EVENTS)
-# topdown.dxnn 모델 키(system_config.json models 등의 키)입니다. 이 모델을 쓰는 이벤트(Backreach·YT)는 모두
+# topdown.dxnn 모델 키(system_config.json models 등의 키)입니다. 이 모델을 쓰는 이벤트(YT)는 모두
 # 엔진 하나와 추적기 하나(Camera.trk_topdown)를 같이 씁니다. 사람·차량도 9클래스 topdown이 찾습니다.
 TOPDOWN_MODEL = "TOPDOWN"
+# side.dxnn 모델 키. 옆에서 비스듬히 보는 언더 카메라의 Backreach가 씁니다(12/16 사용자: Backreach는 topdown 대신 side).
+# side에는 차량 클래스가 없어 승용차·트럭·리치스태커는 speeding(MAIN_V2)에서 가져와 합칩니다(12/16 사용자, backreach_side_rows).
+# YT 이벤트를 같이 켠 카메라는 위에서 보는 화면이라 Backreach도 topdown을 씁니다(person_pass_model).
+SIDE_MODEL = "SIDE"
+SIDE_CLASS_NAMES = ("container", "tank", "spreader", "person", "YT_HEADER", "shelter", "chassis")
 # topdown.dxnn 클래스(1280x736). 0~8은 9클래스 모델과 같고, 13클래스 모델(12/10 train_v1)은 9~12를 더 냅니다.
 # 9클래스 모델도 이 이름표로 그대로 돕니다(9~12를 안 낼 뿐).
 TOPDOWN_CLASS_NAMES = ("YT_HEADER", "CONTAINER_40FT", "CONTAINER_20FT", "YT_CHASSIS_EMPTY", "YT_CHASSIS_HALF",
                        "TANK_20FT", "SPREADER", "PERSON", "VEHICLE",
                        "GRAB_SPREADER_20FT", "GRAB_SPREADER_40FT", "FLOOR_CONE_GROUP", "GRAB_SPREADER_TWIN")
+
+# side·speeding 클래스 번호 → topdown 클래스 번호. 추론 직후 바꿔, 뒤의 감시 ON·OFF·추적·판정·블러·화면은 topdown과 같은 번호로 돕니다.
+# 여기 없는 클래스(side 컨테이너·탱크·대피소, speeding 컨테이너·야드트럭)는 버립니다(YT는 side의 헤드·샤시로 봄).
+SIDE_TO_TOPDOWN = {SIDE_CLASS_NAMES.index(side): TOPDOWN_CLASS_NAMES.index(top) for side, top in (
+    ("spreader", "SPREADER"), ("person", "PERSON"), ("YT_HEADER", "YT_HEADER"), ("chassis", "YT_CHASSIS_EMPTY"))}
+SPEEDING_TO_TOPDOWN = {SPEEDING_CLASS_NAMES.index(name): TOPDOWN_CLASS_NAMES.index("VEHICLE")
+                       for name in ("normalvehicle", "trunklinetruck", "reachstacker")}
+
+
+def backreach_side_rows(side_rows, speeding_rows):
+    """side와 speeding의 검출(행: x1, y1, x2, y2, 점수, 클래스)을 topdown 클래스 번호로 바꿔 한 배열로 합칩니다."""
+    out = [[*row[:5], table[int(row[5])]]
+           for rows, table in ((side_rows, SIDE_TO_TOPDOWN), (speeding_rows, SPEEDING_TO_TOPDOWN))
+           for row in (rows if rows is not None else []) if int(row[5]) in table]
+    return np.array(out, dtype=float) if out else np.empty((0, 6))
+
+
+def topdown_label(class_id, model=TOPDOWN_MODEL):
+    """topdown 번호의 이름. side로 찾은 샤시는 빈·반 샤시를 나누지 않으므로 CHASSIS로 적습니다."""
+    name = TOPDOWN_CLASS_NAMES[class_id] if 0 <= class_id < len(TOPDOWN_CLASS_NAMES) else f"class_{class_id}"
+    return "CHASSIS" if model == SIDE_MODEL and name == "YT_CHASSIS_EMPTY" else name
+
 
 # 컨테이너를 집은 스프레더(13클래스): 이름 → 짐 크기(vision_map 착지 키). 트윈(20ft 둘)은 40ft 자리. 상자는 스프레더 상자 그대로.
 TOPDOWN_GRAB = {"GRAB_SPREADER_20FT": "20", "GRAB_SPREADER_40FT": "40", "GRAB_SPREADER_TWIN": "40"}
@@ -240,6 +267,7 @@ def check_topdown_class_count(count):
 
 # 모델의 클래스 이름(model_confidences에 이름으로 적음). 이름이 빈 칸은 아직 없는 클래스입니다(번호로는 적을 수 있음).
 MODEL_CLASS_NAMES = {"MAIN_V2": SPEEDING_CLASS_NAMES, TOPDOWN_MODEL: TOPDOWN_CLASS_NAMES,
+                     SIDE_MODEL: SIDE_CLASS_NAMES,
                      "FACE": ("face",),
                      "PLATE": ("plate",)}
 
@@ -382,11 +410,11 @@ def load_system_config():
                 # 레이더가 보는 범위. ROI 다각형이 없는 카메라(보정값 없음)는 이 범위(와 polygon)로 차로를 정합니다.
                 "zone": {"min_range_m": 0.0, "max_range_m": 200.0, "max_abs_lateral_m": 50.0}
             },
-            # Backreach: 감시 ON일 때 topdown 사람·차량·YT bbox가 다각형 ROI와 겹치면 이벤트(다른 이벤트와 같은 쿨다운·중복 제한).
+            # Backreach: 감시 ON일 때 side의 사람·YT(헤드·샤시)와 speeding의 차량 bbox가 다각형 ROI와 겹치면 이벤트(다른 이벤트와 같은 쿨다운·중복 제한).
             # 스프레더·컨테이너·탱크는 알람하지 않습니다(BackreachDetector.ALARM_CLASSES).
-            # ON·OFF(BackreachSpreaderGate): 화면의 스프레더로 정합니다: topdown이 스프레더를
+            # ON·OFF(BackreachSpreaderGate): 화면의 스프레더로 정합니다: side가 ROI 좌우 범위 안의 스프레더를
             # spreader_on_sec(초) 넘게 보면 ON, spreader_miss_frames(추론 프레임)보다 오래 못 보면 OFF.
-            # idle_infer_fps: 감시 OFF인 동안(이벤트를 낼 수 없음) topdown 추론 횟수(초당, 0 = 줄이지 않음).
+            # idle_infer_fps: 감시 OFF인 동안(이벤트를 낼 수 없음) side 추론 횟수(초당, 0 = 줄이지 않음).
             "backreach": {"enabled": True, "cooldown_sec": 600, "api_event_type": 12, "blur_face": True, "blur_plate": True,
                           "idle_infer_fps": 3.0, "spreader_on_sec": 3.0, "spreader_miss_frames": 3},
             # YT 헤드압착(관제 11)과 양하 중 위험구역 사람 진입(관제 10 QC_APRON_HDS). Backreach와 같은 topdown을 씁니다.
@@ -404,18 +432,20 @@ def load_system_config():
         # NPU 모델. 키는 model_confidences·model_output_formats·model_engine_pool_sizes와 같습니다.
         # - MAIN_V2(speeding 640x384, SPEEDING_CLASS_NAMES): 과속 카메라의 차량·컨테이너·리치스태커·야드트럭.
         #   FACE(face): 사진 얼굴 가리기. PLATE(plate): 사진 번호판 가리기·과속 번호판 인식
-        # - TOPDOWN(topdown 1280x736, 9·13클래스): YT 헤드압착·사람 진입·Backreach
+        # - TOPDOWN(topdown 1280x736, 9·13클래스): YT 헤드압착·사람 진입
+        # - SIDE(side 640x384, 7클래스): Backreach의 스프레더·사람·YT. 차량은 MAIN_V2(YT 이벤트를 같이 켠 카메라는 topdown 하나)
         "models": {
             "MAIN_V2": "speeding.dxnn",
             "FACE": "face.dxnn",
             "PLATE": "plate.dxnn",
             "TOPDOWN": "topdown.dxnn",
+            "SIDE": "side.dxnn",
         },
         # 모델별·클래스별 점수 기준. 모델마다 {"클래스": 기준}이고, 적지 않은 클래스는 버립니다(모델이 찾아도 쓰지 않음).
         # 클래스는 이름(대소문자 무관, model_class_names) 또는 번호("7")로 적습니다.
         # - 메인 V2(speeding): 승용차·트럭·야드트럭 0.6, 컨테이너·리치스태커 0.5. plate는 적지 않아 버립니다(번호판은
         #   plate.dxnn). 사람·하반신(6·7번)은 모델에 들어오면 이름을 채우고 여기에 적습니다.
-        # - topdown: Backreach의 PERSON 기준은 0.25로 유지하고 YT에만 평택 기준 0.5를 적용합니다.
+        # - topdown·side: Backreach의 PERSON 기준은 0.25로 유지하고 YT에만 평택 기준 0.5를 적용합니다.
         # - PPU 출력 모델(얼굴)은 장치가 약 0.25 아래를 먼저 버려서 그보다 낮은 값은 효과가 없습니다.
         # 검출한 뒤의 판정 기준은 이벤트 설정에 따로 있습니다(번호판 인식 plr.det_conf).
         "model_confidences": {
@@ -424,12 +454,14 @@ def load_system_config():
             "FACE": {"face": 0.35},
             "PLATE": {"plate": 0.1},
             "TOPDOWN": {name: 0.25 for name in TOPDOWN_CLASS_NAMES if name not in TOPDOWN_NEGATIVE},
+            "SIDE": {name: 0.25 for name in ("spreader", "person", "YT_HEADER", "chassis")},
         },
         "model_output_formats": {
             "MAIN_V2": "yolo",
             "FACE": "ppu",
             "PLATE": "yolo",
             "TOPDOWN": "yolo",
+            "SIDE": "yolo",
         },
         # NPU 엔진 수. 엔진 하나는 한 번에 한 장만 처리해(코어 하나), 여러 카메라가 같은 모델을 쓰면 엔진이 많아야 코어
         # 3개를 나눠 씁니다. 엔진마다 NPU 메모리를 따로 씁니다. 메인 V2(과속)·topdown(YT·Backreach 카메라 여러 대)은
@@ -439,6 +471,7 @@ def load_system_config():
             "FACE": 1,
             "PLATE": 1,
             "TOPDOWN": 2,
+            "SIDE": 2,
         },
         # topdown(1280x736 NHWC 입력)은 DXRT ORT 후처리를 씁니다.
         "model_use_ort": {"TOPDOWN": True},
@@ -4428,21 +4461,21 @@ def topdown_privacy_tracks(t_topdown):
 
 def event_model_keys(events):
     """설정된 이벤트가 쓰는 메인·Backreach 모델 키입니다(NPU에 올릴 모델).
-    과속: 메인 V2(speeding.dxnn: 승용차·트럭·컨테이너·리치스태커·야드트럭). Backreach·YT: topdown(같은 엔진을 같이 씀).
+    과속: 메인 V2(speeding.dxnn: 승용차·트럭·컨테이너·리치스태커·야드트럭). YT: topdown, Backreach: side + 메인 V2(차량).
     매 프레임 돌리는 것은 main의 run_camera_inference입니다."""
     keys = []
-    if SPEEDING_EVENT in events:
+    if SPEEDING_EVENT in events or person_pass_model(events) == SIDE_MODEL:
         keys.append("MAIN_V2")
-    if any(name in events for name in PERSON_TOPDOWN_EVENTS):
-        keys.append(TOPDOWN_MODEL)
+    if person_pass_model(events):
+        keys.append(person_pass_model(events))
     return keys
 
 
 def person_pass_model(events):
-    """카메라의 topdown 자리(검출·추적기 trk_topdown)에서 돌릴 모델 키. Backreach·YT가 있으면 topdown, 없으면 None."""
-    if any(name in events for name in PERSON_TOPDOWN_EVENTS):
+    """카메라의 topdown 자리(검출·추적기 trk_topdown)에서 돌릴 모델 키. YT가 있으면 topdown, Backreach만 있으면 side, 없으면 None."""
+    if any(name in events for name in YT_EVENTS):
         return TOPDOWN_MODEL
-    return None
+    return SIDE_MODEL if BACKREACH_EVENT in events else None
 
 
 def format_ai_fps_log(cam):
@@ -4455,7 +4488,7 @@ def format_ai_fps_log(cam):
             + (f" receive_max={receive_max:g}" if receive_max else ""))
     if any(name in cam.events for name in PERSON_TOPDOWN_EVENTS):
         # topdown 실제 추론 횟수입니다. 감시 대기 중(Backreach는 감시 OFF, YT는 양하 감시 전)에는 덜 돌리므로 따로 적습니다.
-        line += f" infer_fps={cam.backreach_infer_fps():.1f}(topdown)"
+        line += f" infer_fps={cam.backreach_infer_fps():.1f}({person_pass_model(cam.events).lower()})"
     if BACKREACH_EVENT in cam.events:
         # Backreach 감시 ON·OFF(스프레더로 정함)
         line += f" backreach={'ON' if cam._read_backreach_state()[0] == 1 else 'OFF'}"
@@ -4510,9 +4543,11 @@ class BackreachSpreaderGate:
 
 
 class BackreachDetector(BaseEventDetector):
-    """Backreach 감시. 감시 ON(스프레더, BackreachSpreaderGate)이면 topdown의 사람·차량·YT(ALARM_CLASSES) 중
+    """Backreach 감시. 감시 ON(스프레더, BackreachSpreaderGate)이면 사람·차량·YT(ALARM_CLASSES) 중
     bbox가 다각형 ROI와 조금이라도 겹치거나 경계에 닿는 객체를 이벤트로 냅니다.
     중심점·하단점 기준이 아니고, 오목한 ROI도 그대로 판정합니다. 빈 ROI에서는 이벤트가 없습니다.
+    사람·YT는 side, 차량은 speeding(YT 이벤트를 같이 켠 카메라는 모두 topdown)이고 클래스 번호는 topdown 것으로 맞춰
+    받습니다(backreach_side_rows).
     쿨다운(기본 600초)과 같은 객체 중복 제한은 Camera 공통 처리가 다른 이벤트와 똑같이 적용합니다."""
     gui_name = "BACKREACH"
     # topdown(1280 입력)은 1920 원본을 1280x720으로 줄여 넣는 기준으로 만들어졌습니다.
@@ -4540,7 +4575,10 @@ class BackreachDetector(BaseEventDetector):
                 continue
             raw_tid, score, class_id = int(t[4]), float(t[5]), int(t[6])
             tid = TOPDOWN_TID_BASE + raw_tid
-            label = TOPDOWN_CLASS_NAMES[class_id] if 0 <= class_id < len(TOPDOWN_CLASS_NAMES) else f"class_{class_id}"
+            model = kwargs.get('person_model')
+            label = topdown_label(class_id, model)
+            if model == SIDE_MODEL and label == "VEHICLE":
+                model = "MAIN_V2"
             triggered.append({
                 'tid': tid,
                 'bbox': box,
@@ -4556,7 +4594,7 @@ class BackreachDetector(BaseEventDetector):
                     'reason': 'spreader_on_and_bbox_overlaps_roi',
                     'backreach_on': 1,
                     'signal_generation': kwargs.get('signal_generation'),
-                    'model': TOPDOWN_MODEL,
+                    'model': model,
                     'raw_tid': raw_tid,
                     'class_id': class_id,
                     'score': score,
@@ -12218,9 +12256,16 @@ class Camera:
             if handler is not None else None
 
     def update_backreach_gate(self, d_topdown, now=None):
-        """topdown을 새로 추론한 프레임마다 부릅니다(run_camera_inference). 스프레더로 감시 ON·OFF를 정합니다."""
-        if self.backreach_gate is not None:
-            self.backreach_gate.update(d_topdown, now)
+        """topdown·side를 새로 추론한 프레임마다 부릅니다(run_camera_inference). 스프레더로 감시 ON·OFF를 정합니다.
+        side 카메라는 가운데가 ROI 좌우 범위 안인 스프레더만 셉니다: 1호기 2번 카메라에서 side가 화면 왼쪽 위 크레인 고정
+        구조물을 늘 스프레더(0.57~0.85)로 봐 감시가 계속 켜졌습니다(12/16)."""
+        if self.backreach_gate is None:
+            return
+        if d_topdown is not None and len(d_topdown) and self.roi_poly and person_pass_model(self.events) == SIDE_MODEL:
+            xs = [p[0] for p in self.roi_poly]
+            center = (d_topdown[:, 0] + d_topdown[:, 2]) / 2
+            d_topdown = d_topdown[(center >= min(xs)) & (center <= max(xs))]
+        self.backreach_gate.update(d_topdown, now)
 
     def _read_backreach_state(self):
         """(감시 ON 1·OFF 0, 변경번호). Backreach가 없는 카메라는 (None, None)입니다."""
@@ -12807,6 +12852,7 @@ class Camera:
                 kwargs = {
                     'privacy_tracks': topdown_privacy_tracks(t_topdown),
                     'topdown_tracks': t_topdown,
+                    'person_model': person_pass_model(self.events),   # 이벤트 기록용(side 검출도 topdown 번호로 바꿔 받음)
                     'backreach_on': br_state[0],
                     'signal_generation': br_state[1],
                 }
@@ -13176,7 +13222,7 @@ class Camera:
         for t in (t_topdown if t_topdown is not None else []):
             tid, cls_id = int(t[4]), int(t[6])
             is_alarmed = (TOPDOWN_TID_BASE + tid) in alarms
-            name = TOPDOWN_CLASS_NAMES[cls_id] if 0 <= cls_id < len(TOPDOWN_CLASS_NAMES) else "OBJ"
+            name = topdown_label(cls_id, person_pass_model(self.events))
             if name == "PERSON": label, color = f"Person [{tid}]", (0, 255, 0)
             elif name == "VEHICLE": label, color = f"Car [{tid}]", (255, 100, 0)
             else: label, color = f"{name} [{tid}]", (0, 255, 0)
@@ -13808,7 +13854,7 @@ def main():
 
     models_cfg = SYS_CFG["models"]
     # 설정된 이벤트가 쓰는 모델만 올립니다(event_model_keys). 과속: 메인 모델 V2(speeding.dxnn: 승용차·트럭·컨테이너·리치스태커·야드트럭),
-    # Backreach·YT: topdown(같은 엔진을 같이 씀).
+    # YT: topdown, Backreach: side + 메인 V2(event_model_keys).
     # 실행 중 cameras.json에 이벤트가 추가되면 load_event_models가 그때 모델을 올립니다.
     event_models = {}
 
@@ -13833,7 +13879,8 @@ def main():
     configured_events = {evt for conf in camera_configs.values() if isinstance(conf, dict) for evt in conf.get('events', [])}
     try:
         logger.info(f"DeepX 모델을 NPU 메모리로 할당 중... (설정된 이벤트: {sorted(configured_events)})")
-        load_event_models(configured_events)
+        for conf in camera_configs.values():   # 모델은 카메라마다 고릅니다(Backreach만 켠 카메라는 side)
+            load_event_models(conf.get('events', []) if isinstance(conf, dict) else [])
 
         # 얼굴(face.dxnn, PPU)과 번호판(plate.dxnn, raw YOLO: 앞 4칸이 중심 x·y·폭·높이) 모델.
         # 번호판 엔진은 과속 번호판 인식(PLR)도 같이 씁니다(PLATE_DETECTOR).
@@ -13950,6 +13997,8 @@ def main():
                     cam.last_topdown_res = None
                 else:
                     cam.last_topdown_res = detection_array(model.infer(fr))
+                    if key == SIDE_MODEL:
+                        cam.last_topdown_res = backreach_side_rows(cam.last_topdown_res, event_models["MAIN_V2"].infer(fr))
                 # 새로 추론한 검출의 스프레더로 Backreach 감시 ON·OFF를 정합니다(다시 쓰는 검출은 세지 않음).
                 cam.update_backreach_gate(cam.last_topdown_res)
             d_topdown = cam.last_topdown_res
@@ -14065,8 +14114,8 @@ def main():
                         with open(config_file, 'r', encoding='utf-8') as f:
                             new_configs = json.load(f)
                         # 새로 추가된 이벤트(과속·Backreach·YT)가 쓰는 모델을 먼저 올립니다.
-                        load_event_models({evt for conf in new_configs.values() if isinstance(conf, dict)
-                                           for evt in conf.get('events', [])})
+                        for conf in new_configs.values():
+                            load_event_models(conf.get('events', []) if isinstance(conf, dict) else [])
                         for c in cams:
                             if c.ip in new_configs:
                                 c.update_config(new_configs[c.ip])
