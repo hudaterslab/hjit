@@ -4,7 +4,8 @@
 #   bash local_git.sh 1 2            : 1호기와 2호기에만 넣습니다.
 #   bash local_git.sh --code-only    : 모델은 빼고 코드와 음성만 넣습니다.
 # 이미 같은 코드·모델은 다시 보내지 않으므로, 코드만 고쳤을 때도 똑같이 실행하면 됩니다.
-# 과속 단말기의 ~/hjit(실행 중인 프로그램)는 건드리지 않습니다. 받은 코드는 ~/hjit_relay에 따로 둡니다.
+# 과속 단말기의 ~/hjit 폴더 하나만 씁니다. 코드는 GitLab의 최신 main을 바로 보내므로, 과속 프로그램의 코드는 바뀌지 않습니다.
+# 모델은 download.sh로 이 폴더에 받아서 보냅니다(내용이 다른 모델은 옛 파일을 _bak_으로 남기고 바꿈).
 # 단말기의 설정(cameras.json 등)과 이벤트 기록은 저장소에 없는 파일이라 그대로 남습니다.
 # 단말기에서 고친 코드가 있으면 덮지 않고 멈춥니다. 프로그램을 다시 켜지도 않습니다.
 # 라이브러리(파이썬 패키지, NPU 드라이버)는 넣지 않고, 빠진 것이 있으면 이름을 알려줍니다.
@@ -13,13 +14,15 @@
 set -u
 
 GIT_URL="${HJIT_GIT_URL:-http://100.123.1.173/hudaters_lab1/hjit.git}"
-RELAY_DIR="${HJIT_RELAY_DIR:-$HOME/hjit_relay}"
+# 이 파일이 있는 폴더(과속 단말기의 ~/hjit). 새 버전으로 다시 실행될 때는 HJIT_DIR로 넘겨받습니다.
+PROJECT_DIR="${HJIT_DIR:-$( cd "$( dirname "${BASH_SOURCE[0]:-.}" )" && pwd )}"
+CODE=""   # 보낼 커밋(GitLab의 최신 main)
 DEVICE_USER="${HJIT_DEVICE_USER:-hudaters}"
 TODAY=$(date +%Y%m%d)
 DEVICES=()
 
 usage() {
-    sed -n '2,12s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
+    sed -n '2,13s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
 }
 
 # 1호기 172.16.69.16, 2호기 172.16.69.26 ... 5호기 172.16.69.56
@@ -32,27 +35,26 @@ is_reachable() {
     timeout 5 bash -c "exec 3<>/dev/tcp/$(device_ip "$1")/22" 2> /dev/null
 }
 
-# GitLab의 최신 main을 ~/hjit_relay에 받습니다.
-update_relay() {
+# GitLab의 최신 main을 가져옵니다. git 기록만 받고, 이 폴더의 코드 파일은 바꾸지 않습니다.
+fetch_code() {
     echo "-> GitLab에서 최신 코드를 받습니다: $GIT_URL"
-    if [ ! -e "$RELAY_DIR" ]; then
-        git clone -q --branch main "$GIT_URL" "$RELAY_DIR" || return 1
-    elif [ ! -e "$RELAY_DIR/.git" ]; then
-        echo "❌ $RELAY_DIR 폴더가 있는데 git 저장소가 아닙니다. 확인 후 다시 실행하세요."
+    if [ ! -e "$PROJECT_DIR/.git" ]; then
+        echo "❌ $PROJECT_DIR 은 git으로 받은 폴더가 아닙니다. ~/hjit에서 실행하세요."
         return 1
-    else
-        git -C "$RELAY_DIR" fetch -q "$GIT_URL" main || return 1
-        if [ "$(git -C "$RELAY_DIR" symbolic-ref -q --short HEAD)" != "main" ] \
-            || ! git -C "$RELAY_DIR" merge -q --ff-only FETCH_HEAD; then
-            echo "❌ $RELAY_DIR 의 코드가 GitLab과 갈라져 있습니다. 이 폴더는 중계용이니 직접 고치지 마세요."
-            return 1
-        fi
-        if [ "$(git -C "$RELAY_DIR" rev-parse HEAD)" != "$(git -C "$RELAY_DIR" rev-parse FETCH_HEAD)" ]; then
-            echo "❌ $RELAY_DIR 에 GitLab에 없는 커밋이 있습니다. GitLab에 먼저 올리세요."
-            return 1
-        fi
     fi
-    echo "   $(git -C "$RELAY_DIR" log -1 --format='%h %s')"
+    git -C "$PROJECT_DIR" fetch -q "$GIT_URL" main || return 1
+    CODE=$(git -C "$PROJECT_DIR" rev-parse -q --verify FETCH_HEAD) || return 1
+    echo "   $(git -C "$PROJECT_DIR" log -1 --format='%h %s' "$CODE")"
+}
+
+# 이 폴더의 local_git.sh가 GitLab 것과 다르면 GitLab 것으로 다시 실행합니다(옛 버전으로 보내지 않게).
+run_latest_script() {
+    local latest
+    [ -z "${HJIT_DIR:-}" ] || return 0
+    latest=$(git -C "$PROJECT_DIR" show "$CODE:local_git.sh") || return 0
+    [ "$latest" != "$(cat "${BASH_SOURCE[0]}")" ] || return 0
+    echo "   local_git.sh도 GitLab의 새 버전으로 실행합니다."
+    HJIT_DIR="$PROJECT_DIR" exec bash -c "$latest" local_git.sh "$@"
 }
 
 # 단말기에 코드를 넣습니다. $1=접속 대상(사용자@주소)
@@ -87,8 +89,8 @@ fi
 EOF
 
     # 작업 중인 브랜치가 아니라 relay/main에 올린 뒤, 단말기에서 앞으로 감기만 합니다.
-    GIT_SSH_COMMAND="ssh ${SSH_OPTS[*]}" git -C "$RELAY_DIR" push -q "$target:hjit" \
-        "+HEAD:refs/remotes/relay/main" || return 1
+    GIT_SSH_COMMAND="ssh ${SSH_OPTS[*]}" git -C "$PROJECT_DIR" push -q "$target:hjit" \
+        "+$CODE:refs/remotes/relay/main" || return 1
 
     ssh "${SSH_OPTS[@]}" "$target" 'bash -s' << 'EOF'
 cd "$HOME/hjit" || exit 1
@@ -108,7 +110,7 @@ EOF
 # 단말기에 모델을 넣습니다. 같은 파일은 건너뛰고, 다르면 옛 파일을 <이름>_bak_<날짜>로 남깁니다.
 send_models() {
     local target="$1" file name sha result failed=0
-    for file in "$RELAY_DIR"/*.dxnn "$RELAY_DIR"/*.onnx; do
+    for file in "$PROJECT_DIR"/*.dxnn "$PROJECT_DIR"/*.onnx; do
         [ -f "$file" ] || continue
         name=$(basename "$file")
         [[ "$name" == *_bak_* ]] && continue
@@ -164,9 +166,10 @@ main() {
         all=1
     fi
 
-    update_relay || { echo "❌ GitLab에서 코드를 받지 못했습니다. 단말기는 바꾸지 않았습니다."; return 1; }
+    fetch_code || { echo "❌ GitLab에서 코드를 받지 못했습니다. 단말기는 바꾸지 않았습니다."; return 1; }
+    run_latest_script "$@"
     if [ $models -eq 1 ]; then
-        bash "$RELAY_DIR/download.sh" || { echo "❌ 모델을 받지 못했습니다. 단말기는 바꾸지 않았습니다. 코드만 넣으려면 --code-only를 붙이세요."; return 1; }
+        bash "$PROJECT_DIR/download.sh" || { echo "❌ 모델을 받지 못했습니다. 단말기는 바꾸지 않았습니다. 코드만 넣으려면 --code-only를 붙이세요."; return 1; }
     fi
 
     # 한 번 연 SSH 연결을 같이 써서 비밀번호를 단말기마다 한 번만 묻습니다.
