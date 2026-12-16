@@ -1227,11 +1227,11 @@ def receiver_event_send_allowed(cctv_id, event_name):
     return not (isinstance(flags, dict) and flags.get(event_name) is False)
 
 
-# cameras.json 카메라별 receiver_event_off_hours {이벤트 이름: ["17:30", "08:00"]}(시작, 끝): 이 시간대에 난 이벤트는
+# cameras.json 카메라별 receiver_event_off_hours {이벤트 이름: ["17:30", "07:00"]}(시작, 끝): 이 시간대에 난 이벤트는
 # 판정·녹화·번호판 읽기는 그대로 하고 관제 전송(사진·영상)만 막습니다. 시작 시각부터 끝 시각 직전까지이고, 시작이 끝보다
-# 늦으면 자정을 넘깁니다(17:30~다음 날 08:00). 보내는 시각이 아니라 이벤트 시각(KST)으로 봅니다. 이 값이 없는 이벤트는
+# 늦으면 자정을 넘깁니다(17:30~다음 날 07:00). 보내는 시각이 아니라 이벤트 시각(KST)으로 봅니다. 이 값이 없는 이벤트는
 # 항상 보냅니다. 마법사가 과속을 고른 카메라에 기본값(RECEIVER_OFF_HOURS_DEFAULT)을 적고, 사람이 고칩니다.
-RECEIVER_OFF_HOURS_DEFAULT = {SPEEDING_EVENT: ["17:30", "08:00"]}
+RECEIVER_OFF_HOURS_DEFAULT = {SPEEDING_EVENT: ["17:30", "07:00"]}
 # {str(cctv_id): {이벤트 이름: (시작 분, 끝 분)}} — Camera가 설정을 읽을 때마다 채웁니다.
 RECEIVER_OFF_HOURS_BY_CAM = {}
 
@@ -1262,7 +1262,7 @@ def parse_receiver_off_hours(conf, label):
             start, end = (_clock_minutes(text) for text in value)
         except (TypeError, ValueError) as error:
             logger.warning(f"[{label}] receiver_event_off_hours.{name} 값 {value!r}을 읽지 못해 관제 전송을 끄지 않습니다"
-                           f'(["17:30", "08:00"]처럼 적으세요): {error}')
+                           f'(["17:30", "07:00"]처럼 적으세요): {error}')
             continue
         parsed[name] = (start, end)
     return parsed
@@ -8722,7 +8722,7 @@ def run_wizard_batch_mode(rtsp_list, existing_configs=None):
                         kept_status = {name: on for name, on in old_status.items() if name in events}
                         if kept_status:
                             configs[ip]["receiver_event_status"] = kept_status
-                    # 관제 전송 꺼짐 시간대(receiver_event_off_hours): 과속을 고르면 기본값 17:30~08:00을 적고, 전에 적어 둔
+                    # 관제 전송 꺼짐 시간대(receiver_event_off_hours): 과속을 고르면 기본값 17:30~07:00을 적고, 전에 적어 둔
                     # 값은 그대로 둡니다.
                     off_hours = wizard_receiver_off_hours(events, old_conf.get("receiver_event_off_hours"))
                     # 현장 스피커 방송(speaker_enable·ip_speaker·sound): 과속·헤드압착 카메라에 묻지 않고
@@ -9691,6 +9691,8 @@ PLR_MAX_FRAMES = 60        # 번호판을 찾아볼 원본 프레임 수 상한(
 PLR_ENOUGH_PLATES = 8      # 화면 끝에 닿지 않은 번호판이 이만큼 모이면 더 먼 장은 찾지 않음
 PLR_SKIP_STEP = 3          # 번호판이 처음 나올 때까지는 이 장수마다 1장만 봄(번호판이 화면 밖으로 나간 끝부분을 빨리 지나감)
 PLR_OCR_TOP_K = 5          # OCR할 장수(가까운 순)
+PLR_RETRY_BAD_READS = 2    # 읽은 장 중 번호판 형식에 맞지 않게 읽힌 장이 이만큼 이상이면 더 먼 장을 다시 찾음
+PLR_RETRY_MORE_PLATES = 8  # 다시 찾을 때 더 모을 번호판 수(화면 끝에 닿지 않은 것)
 PLR_SHARP_MIN_FRAC = 0.35  # 가장 또렷한 번호판 선명도의 이 비율보다 흐린 장은 뺌
 PLR_EDGE_FRAC = 0.005      # 번호판이 원본 화면 끝에서 가로의 이 비율 안에 닿으면 잘린 것으로 봄
 PLR_REATTACH_MIN_AREA_FRAC = 0.5  # 놓친 뒤 다시 붙을 박스는 이미 따라가던 가장 큰 박스의 이 비율 이상이어야 함
@@ -9996,6 +9998,29 @@ def make_unsent_evidence_image(out_dir, meta, result, kind, reason):
     return name
 
 
+def follow_box_at(follow_boxes, pts, max_gap=0.15):
+    """따라간 차량 박스([[pts, 박스], ...])에서 그 시각(pts)의 박스(사진에 그리는 용도). 가장 가까운 박스가 max_gap초 안일 때만
+    돌려주고 없으면 None.
+    AI는 영상 15장 중 10장만 보므로 사진으로 고른 장에는 박스가 없을 수 있습니다. 그때 옆 장 박스를 그대로 그리면 차보다
+    한 장 늦거나 빠른 자리에 그려지므로, 앞뒤 박스가 다 있으면 시간 비율로 이어 그 시각 자리를 구합니다.
+    앞이나 뒤 한쪽에만 있으면 가장 가까운 박스 그대로입니다."""
+    boxes = sorted(follow_boxes or [], key=lambda b: b[0])
+    if not boxes or pts is None:
+        return None
+    near = min(boxes, key=lambda b: abs(b[0] - pts))
+    if abs(near[0] - pts) > max_gap:
+        return None
+    if abs(near[0] - pts) < 0.005:      # 그 장의 박스가 있음(저장된 박스 시각은 소수 4자리로 반올림돼 있어 조금 다름)
+        return list(near[1])
+    before = [b for b in boxes if b[0] <= pts]
+    after = [b for b in boxes if b[0] >= pts]
+    if not before or not after or after[0][0] - before[-1][0] <= 1e-6:
+        return list(near[1])
+    (t0, b0), (t1, b1) = before[-1], after[0]
+    k = (pts - t0) / (t1 - t0)
+    return [round(a + (b - a) * k, 2) for a, b in zip(b0, b1)]
+
+
 def make_evidence_image(out_dir, meta, rows, final, api_scene=None):
     """증거 3장 묶음(evidence.jpg): ① 전체 장면(차량·번호판 표시) ② 차량 ③ 번호판 확대 + 시각·레이더 속도·영상 재검증·확정 번호.
     확정 번호와 같은 번호로 읽힌 장 중 가장 늦은(차가 가장 가까운) 원본 프레임 하나로 만듭니다(카메라 1대로 영국식 3장 촬영을 대신). 만들면 파일 이름, 못 만들면 None.
@@ -10017,10 +10042,7 @@ def make_evidence_image(out_dir, meta, rows, final, api_scene=None):
     px1, py1, px2, py2 = best["plate"]["box_full"]
     inf = meta.get("inference_shape") or [H, W]
     sx, sy = W / float(inf[1]), H / float(inf[0])
-    fb = None
-    if best.get("pts") is not None:
-        near = min((b for b in meta.get("follow_boxes") or []), key=lambda b: abs(b[0] - best["pts"]), default=None)
-        fb = near[1] if near is not None and abs(near[0] - best["pts"]) <= 0.15 else None
+    fb = follow_box_at(meta.get("follow_boxes"), best.get("pts"))
     # 따라간 박스가 없으면 이벤트 시점 박스는 그 프레임이 이벤트 시점 근처(0.3초 이내)일 때만 씀(그 뒤엔 차가 이동함)
     # 차 박스 없이 레이더로 고른 장(mode radar)은 이벤트 박스가 화면 전체일 수 있어 번호판 둘레로 차량 칸을 만듭니다.
     vb = fb or (meta.get("event_bbox") if abs(float(best.get("dt") or 0.0)) <= 0.3 and best.get("mode") != "radar" else None)
@@ -10626,30 +10648,54 @@ def _plr_on_fullres(out_dir, meta):
         if found >= PLR_ENOUGH_PLATES:
             break
         examine(order[i])
-    # 찾은 순서(가까운 장부터)를 시간순으로 되돌립니다(고르기·증거 사진은 시간순 기준).
-    rows.sort(key=lambda r: r["frame"])
-    plates = {i: plates[r["frame"]] for i, r in enumerate(rows) if r["frame"] in plates}
-    picked = pick_plates_for_ocr([{"key": i, "width": rows[i]["plate"]["size"][0], "edge": rows[i]["plate"]["edge"],
-                                   "sharp": rows[i]["plate"]["sharp"]} for i in plates])
     flat_dir = out_dir / "plr_flat"
-    for i in picked:
-        # 번호판을 펴서 읽습니다(OCR은 편 번호판으로 학습). 못 편 장은 학습 사진과 같이 크롭을 그대로 읽습니다.
-        plate, origin = plates[i]
-        info = rows[i]["plate"]
-        t0 = time.perf_counter()
-        flat = recognizer.flattener.flatten(plate, info["box_full"], origin, full_shape)
-        # 분석용: 폈는지, 못 편 이유, 번호판 종류(long·short), 점수, 4점(원본 좌표), 걸린 시간, 편 사진 파일
-        info["flat"] = {"ok": flat["ok"], "reason": flat["reason"], "kind": flat["kind"],
-                        "box_conf": round(flat["box_conf"], 4), "kpt_conf": round(flat["kpt_conf"], 4),
-                        "quad": ([[round(float(x), 1), round(float(y), 1)] for x, y in flat["quad"]]
-                                 if flat["quad"] is not None else None),
-                        "ms": round((time.perf_counter() - t0) * 1000.0, 2)}
-        if flat["ok"]:
-            flat_dir.mkdir(exist_ok=True)
-            name = f"flat_{Path(rows[i]['frame']).stem}.jpg"
-            cv2.imwrite(str(flat_dir / name), flat["image"], [cv2.IMWRITE_JPEG_QUALITY, 95])
-            info["flat"]["file"] = f"plr_flat/{name}"
-        info["ocr"] = recognizer.read_plate(flat["image"] if flat["ok"] else plate)
+
+    def read_plates(cands):
+        """번호판이 잡힌 장(cands) 가운데 고른 장(pick_plates_for_ocr)을 펴서 읽고, 읽은 장들을 돌려줍니다."""
+        cands = sorted(cands, key=lambda r: r["frame"])      # 시간순(고르기는 최신 순 기준)
+        keys = pick_plates_for_ocr([{"key": i, "width": r["plate"]["size"][0], "edge": r["plate"]["edge"],
+                                     "sharp": r["plate"]["sharp"]} for i, r in enumerate(cands)])
+        for i in keys:
+            # 번호판을 펴서 읽습니다(OCR은 편 번호판으로 학습). 못 편 장은 학습 사진과 같이 크롭을 그대로 읽습니다.
+            plate, origin = plates[cands[i]["frame"]]
+            info = cands[i]["plate"]
+            t0 = time.perf_counter()
+            flat = recognizer.flattener.flatten(plate, info["box_full"], origin, full_shape)
+            # 분석용: 폈는지, 못 편 이유, 번호판 종류(long·short), 점수, 4점(원본 좌표), 걸린 시간, 편 사진 파일
+            info["flat"] = {"ok": flat["ok"], "reason": flat["reason"], "kind": flat["kind"],
+                            "box_conf": round(flat["box_conf"], 4), "kpt_conf": round(flat["kpt_conf"], 4),
+                            "quad": ([[round(float(x), 1), round(float(y), 1)] for x, y in flat["quad"]]
+                                     if flat["quad"] is not None else None),
+                            "ms": round((time.perf_counter() - t0) * 1000.0, 2)}
+            if flat["ok"]:
+                flat_dir.mkdir(exist_ok=True)
+                name = f"flat_{Path(cands[i]['frame']).stem}.jpg"
+                cv2.imwrite(str(flat_dir / name), flat["image"], [cv2.IMWRITE_JPEG_QUALITY, 95])
+                info["flat"]["file"] = f"plr_flat/{name}"
+            info["ocr"] = recognizer.read_plate(flat["image"] if flat["ok"] else plate)
+        return [cands[i] for i in keys]
+
+    read_rows = read_plates([r for r in rows if r["frame"] in plates])
+    # 읽은 장 중 번호판 형식에 맞지 않게 읽힌 장이 PLR_RETRY_BAD_READS장 이상이면, 멈춘 곳보다 더 먼 장에서 번호판을
+    # PLR_RETRY_MORE_PLATES장 더 찾아 그중 고른 장을 읽습니다(다수결은 먼저 읽은 것과 합쳐서, finalize_plate).
+    # 번호판처럼 생긴 표지판(트레일러 앞 노란 표지판)이 가까운 장을 다 채우면 진짜 번호판이 있는 장까지 가지 못합니다.
+    retry = None
+    bad = sum(1 for r in read_rows
+              if not any(plate_shape(plate_read_text(o)[0]) for o in (r["plate"].get("ocr") or {}).values()))
+    seen = {r["frame"] for r in rows}
+    deepest = max((i for i, f in enumerate(order) if f["file"] in seen), default=len(order))
+    if bad >= PLR_RETRY_BAD_READS and order[deepest + 1:]:
+        goal, before = found + PLR_RETRY_MORE_PLATES, len(rows)
+        for f in order[deepest + 1:]:
+            if found >= goal:
+                break
+            examine(f)
+        more = [r for r in rows[before:] if r["frame"] in plates]
+        more_read = read_plates(more)
+        read_rows = read_rows + more_read
+        retry = {"bad_reads": bad, "frames": len(rows) - before, "plates": len(more), "ocr": len(more_read)}
+    # 찾은 순서(가까운 장부터)를 시간순으로 되돌립니다(증거 사진은 시간순 기준).
+    rows.sort(key=lambda r: r["frame"])
 
     summary = {}
     reads = [r["plate"]["ocr"]["cpu"] for r in rows if r["plate"] and "cpu" in (r["plate"].get("ocr") or {})]
@@ -10666,7 +10712,8 @@ def _plr_on_fullres(out_dir, meta):
         "models": {"det_model": os.path.basename(recognizer.det.engine_path), "pose_model": cfg["pose_model"],
                    "ocr_cpu_model": cfg["ocr_cpu_model"]},
         "vehicle_crop_full": list(event_crop), "frames_used": len(rows),
-        "final": drop_boxless_plate(drop_receding_plate(finalize_plate(rows), rows), rows, meta), "ocr_frames": len(picked),
+        "final": drop_boxless_plate(drop_receding_plate(finalize_plate(rows), rows), rows, meta), "ocr_frames": len(read_rows),
+        "ocr_retry": retry,     # 다시 찾았으면 {형식이 깨진 장수, 더 본 장수, 더 찾은 번호판, 더 읽은 장수}, 아니면 None
         "follow_boxes": meta.get("follow_boxes"),
         "plates_found": sum(1 for r in rows if r["plate"]),
         "det_ms_avg": round(float(np.mean(det_ms)), 2) if det_ms else None,
