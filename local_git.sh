@@ -1,11 +1,13 @@
 #!/bin/bash
-# 인터넷이 없는 인천 1~5호기 단말기에 코드를 넣는 스크립트. 인터넷이 되는 과속 단말기에서 실행합니다.
-#   bash local_git.sh             : GitLab의 최신 main을 받아 1호기의 ~/hjit에 넣습니다.
-#   bash local_git.sh 1 2         : 1호기와 2호기에 넣습니다.
-#   bash local_git.sh --models 1  : 모델 파일(.dxnn, .onnx)도 받아서 넣습니다. 처음 설치할 때 씁니다.
+# 인터넷이 없는 인천 1~5호기 단말기에 코드·음성·모델을 넣는 스크립트. 인터넷이 되는 과속 단말기에서 실행합니다.
+#   bash local_git.sh                : GitLab의 최신 main과 모델을 받아 1호기의 ~/hjit에 넣습니다.
+#   bash local_git.sh 1 2            : 1호기와 2호기에 넣습니다.
+#   bash local_git.sh --code-only 1  : 모델은 빼고 코드와 음성만 넣습니다.
+# 이미 같은 코드·모델은 다시 보내지 않으므로, 코드만 고쳤을 때도 똑같이 실행하면 됩니다.
 # 과속 단말기의 ~/hjit(실행 중인 프로그램)는 건드리지 않습니다. 받은 코드는 ~/hjit_relay에 따로 둡니다.
 # 단말기의 설정(cameras.json 등)과 이벤트 기록은 저장소에 없는 파일이라 그대로 남습니다.
 # 단말기에서 고친 코드가 있으면 덮지 않고 멈춥니다. 프로그램을 다시 켜지도 않습니다.
+# 라이브러리(파이썬 패키지, NPU 드라이버)는 넣지 않고, 빠진 것이 있으면 이름을 알려줍니다.
 # 단말기마다 비밀번호를 한 번 묻습니다(SSH 키가 등록돼 있으면 묻지 않음).
 
 set -u
@@ -17,7 +19,7 @@ TODAY=$(date +%Y%m%d)
 DEVICES=()
 
 usage() {
-    sed -n '2,9s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
+    sed -n '2,12s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
 }
 
 # 1호기 172.16.69.16, 2호기 172.16.69.26 ... 5호기 172.16.69.56
@@ -123,12 +125,30 @@ send_models() {
     return $failed
 }
 
+# 단말기에 프로그램 실행에 필요한 것이 깔려 있는지 보고, 빠진 것을 알려줍니다(설치는 하지 않음).
+check_libraries() {
+    ssh "${SSH_OPTS[@]}" "$1" 'bash -s' << 'EOF'
+missing=()
+for mod in numpy cv2 requests pytz psutil PIL onnxruntime dx_engine; do
+    python3 -c "import $mod" > /dev/null 2>&1 || missing+=("$mod")
+done
+for cmd in ffmpeg dxrt-cli; do
+    command -v "$cmd" > /dev/null 2>&1 || missing+=("$cmd")
+done
+if [ ${#missing[@]} -gt 0 ]; then
+    echo "   ⚠️ 빠진 라이브러리·프로그램: ${missing[*]} (따로 설치해야 합니다)"
+else
+    echo "   라이브러리: 필요한 것이 모두 있습니다."
+fi
+EOF
+}
+
 main() {
-    local models=0 arg n target
+    local models=1 arg n target
     local ok=() failed=()
     for arg in "$@"; do
         case "$arg" in
-            --models) models=1 ;;
+            --code-only) models=0 ;;
             -h|--help) usage; return 0 ;;
             [1-5]) DEVICES+=("$arg") ;;
             *) echo "❌ 알 수 없는 값: $arg (호기는 1~5)"; echo; usage; return 1 ;;
@@ -138,7 +158,7 @@ main() {
 
     update_relay || { echo "❌ GitLab에서 코드를 받지 못했습니다. 단말기는 바꾸지 않았습니다."; return 1; }
     if [ $models -eq 1 ]; then
-        bash "$RELAY_DIR/download.sh" || { echo "❌ 모델을 받지 못했습니다. 단말기는 바꾸지 않았습니다."; return 1; }
+        bash "$RELAY_DIR/download.sh" || { echo "❌ 모델을 받지 못했습니다. 단말기는 바꾸지 않았습니다. 코드만 넣으려면 --code-only를 붙이세요."; return 1; }
     fi
 
     # 한 번 연 SSH 연결을 같이 써서 비밀번호를 단말기마다 한 번만 묻습니다.
@@ -150,6 +170,7 @@ main() {
         target="$DEVICE_USER@$(device_ip "$n")"
         echo "-> ${n}호기($(device_ip "$n"))에 넣습니다."
         if send_code "$target" && { [ $models -eq 0 ] || send_models "$target"; }; then
+            check_libraries "$target"
             ok+=("${n}호기")
         else
             echo "   ❌ ${n}호기에 다 넣지 못했습니다."

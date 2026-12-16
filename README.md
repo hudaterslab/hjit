@@ -19,7 +19,7 @@ HJIT 항만 AI CCTV 단말기 프로그램입니다. 단말기(DeepX NPU 미니P
 | `install_hjit.sh` | 단말기 설치(NPU 드라이버, 패키지, 모델 받기, 자동 실행 서비스 등록) |
 | `download.sh` | 모델 파일(`.dxnn`, `.onnx`) 받기 |
 | `setup_remote.sh` | 원격 접속 설정(Tailscale, VNC, 자동 로그인) |
-| `local_git.sh` | 인터넷이 없는 1~5호기에 코드·모델 넣기(과속 단말기에서 실행) |
+| `local_git.sh` | 인터넷이 없는 1~5호기에 코드·음성·모델 넣기(과속 단말기에서 실행) |
 | `test_hjit.py` | 과속 판정 재현 시험 |
 | `plate_dict.txt` | 번호판 글자 사전 |
 | `sounds/` | 경고 음성 |
@@ -52,17 +52,17 @@ bash install_hjit.sh
 git clone http://100.123.1.173/hudaters_lab1/hjit.git ~/hjit_relay
 ```
 
-GitLab에 올린 뒤에는 이것만 실행합니다.
+GitLab에 올린 뒤에는 이것만 실행합니다. 최신 코드는 스크립트가 받으므로 다시 clone하지 않습니다. 코드만 고쳤을 때도 같고, 이미 같은 모델은 다시 보내지 않습니다.
 
 ```bash
 bash ~/hjit_relay/local_git.sh              # 1호기
 bash ~/hjit_relay/local_git.sh 1 2          # 1·2호기
-bash ~/hjit_relay/local_git.sh --models 1   # 모델 파일까지(처음 설치할 때)
+bash ~/hjit_relay/local_git.sh --code-only  # 모델은 빼고 코드와 음성만
 ```
 
 - 단말기에서 고친 코드가 있으면 덮지 않고 멈춥니다. 설정과 이벤트 기록은 그대로 남습니다.
 - 프로그램을 다시 켜지는 않습니다. 새 코드는 단말기에서 프로그램을 다시 켜야 적용됩니다.
-- NPU 드라이버와 우분투·파이썬 패키지는 넣지 않습니다.
+- NPU 드라이버와 우분투·파이썬 패키지는 넣지 않고, 빠진 것이 있으면 이름을 알려줍니다.
 
 ## 실행
 
