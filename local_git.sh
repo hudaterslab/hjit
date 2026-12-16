@@ -1,0 +1,170 @@
+#!/bin/bash
+# 인터넷이 없는 인천 1~5호기 단말기에 코드를 넣는 스크립트. 인터넷이 되는 과속 단말기에서 실행합니다.
+#   bash local_git.sh             : GitLab의 최신 main을 받아 1호기의 ~/hjit에 넣습니다.
+#   bash local_git.sh 1 2         : 1호기와 2호기에 넣습니다.
+#   bash local_git.sh --models 1  : 모델 파일(.dxnn, .onnx)도 받아서 넣습니다. 처음 설치할 때 씁니다.
+# 과속 단말기의 ~/hjit(실행 중인 프로그램)는 건드리지 않습니다. 받은 코드는 ~/hjit_relay에 따로 둡니다.
+# 단말기의 설정(cameras.json 등)과 이벤트 기록은 저장소에 없는 파일이라 그대로 남습니다.
+# 단말기에서 고친 코드가 있으면 덮지 않고 멈춥니다. 프로그램을 다시 켜지도 않습니다.
+# 단말기마다 비밀번호를 한 번 묻습니다(SSH 키가 등록돼 있으면 묻지 않음).
+
+set -u
+
+GIT_URL="${HJIT_GIT_URL:-http://100.123.1.173/hudaters_lab1/hjit.git}"
+RELAY_DIR="${HJIT_RELAY_DIR:-$HOME/hjit_relay}"
+DEVICE_USER="${HJIT_DEVICE_USER:-hudaters}"
+TODAY=$(date +%Y%m%d)
+DEVICES=()
+
+usage() {
+    sed -n '2,9s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
+}
+
+# 1호기 172.16.69.16, 2호기 172.16.69.26 ... 5호기 172.16.69.56
+device_ip() {
+    echo "172.16.69.${1}6"
+}
+
+# GitLab의 최신 main을 ~/hjit_relay에 받습니다.
+update_relay() {
+    echo "-> GitLab에서 최신 코드를 받습니다: $GIT_URL"
+    if [ ! -e "$RELAY_DIR" ]; then
+        git clone -q --branch main "$GIT_URL" "$RELAY_DIR" || return 1
+    elif [ ! -e "$RELAY_DIR/.git" ]; then
+        echo "❌ $RELAY_DIR 폴더가 있는데 git 저장소가 아닙니다. 확인 후 다시 실행하세요."
+        return 1
+    else
+        git -C "$RELAY_DIR" fetch -q "$GIT_URL" main || return 1
+        if [ "$(git -C "$RELAY_DIR" symbolic-ref -q --short HEAD)" != "main" ] \
+            || ! git -C "$RELAY_DIR" merge -q --ff-only FETCH_HEAD; then
+            echo "❌ $RELAY_DIR 의 코드가 GitLab과 갈라져 있습니다. 이 폴더는 중계용이니 직접 고치지 마세요."
+            return 1
+        fi
+        if [ "$(git -C "$RELAY_DIR" rev-parse HEAD)" != "$(git -C "$RELAY_DIR" rev-parse FETCH_HEAD)" ]; then
+            echo "❌ $RELAY_DIR 에 GitLab에 없는 커밋이 있습니다. GitLab에 먼저 올리세요."
+            return 1
+        fi
+    fi
+    echo "   $(git -C "$RELAY_DIR" log -1 --format='%h %s')"
+}
+
+# 단말기에 코드를 넣습니다. $1=접속 대상(사용자@주소)
+send_code() {
+    local target="$1"
+
+    # 넣어도 되는 상태인지 먼저 봅니다. 폴더가 없으면 빈 저장소를 만듭니다.
+    ssh "${SSH_OPTS[@]}" "$target" 'bash -s' << 'EOF' || return 1
+dir="$HOME/hjit"
+if ! command -v git > /dev/null 2>&1; then
+    echo "   ❌ 단말기에 git이 없습니다."
+    exit 1
+fi
+if [ -e "$dir/.git" ]; then
+    branch=$(git -C "$dir" symbolic-ref -q --short HEAD || echo "브랜치 없음")
+    if [ "$branch" != "main" ]; then
+        echo "   ❌ ~/hjit가 main이 아니라 '$branch' 상태입니다. 바꾸지 않았습니다."
+        exit 1
+    fi
+    changed=$(git -C "$dir" status --porcelain --untracked-files=no) || exit 1
+    if [ -n "$changed" ]; then
+        echo "   ❌ 단말기에서 고친 코드가 있어 덮지 않았습니다:"
+        echo "$changed" | sed 's/^/      /'
+        exit 1
+    fi
+elif [ -d "$dir" ] && [ -n "$(ls -A "$dir")" ]; then
+    echo "   ❌ ~/hjit 폴더가 있는데 git 저장소가 아닙니다. 바꾸지 않았습니다."
+    exit 1
+else
+    git init -q "$dir" && git -C "$dir" symbolic-ref HEAD refs/heads/main || exit 1
+fi
+EOF
+
+    # 작업 중인 브랜치가 아니라 relay/main에 올린 뒤, 단말기에서 앞으로 감기만 합니다.
+    GIT_SSH_COMMAND="ssh ${SSH_OPTS[*]}" git -C "$RELAY_DIR" push -q "$target:hjit" \
+        "+HEAD:refs/remotes/relay/main" || return 1
+
+    ssh "${SSH_OPTS[@]}" "$target" 'bash -s' << 'EOF'
+cd "$HOME/hjit" || exit 1
+old=$(git rev-parse -q --verify --short HEAD || echo "없음")
+if ! git merge -q --ff-only refs/remotes/relay/main; then
+    echo "   ❌ 단말기의 코드가 GitLab과 갈라졌거나 같은 이름의 파일이 있어 바꾸지 않았습니다."
+    exit 1
+fi
+if [ "$(git rev-parse HEAD)" != "$(git rev-parse refs/remotes/relay/main)" ]; then
+    echo "   ❌ 단말기에 GitLab에 없는 커밋이 있습니다. 바꾸지 않았습니다."
+    exit 1
+fi
+echo "   코드: $old → $(git log -1 --format='%h %s')"
+EOF
+}
+
+# 단말기에 모델을 넣습니다. 같은 파일은 건너뛰고, 다르면 옛 파일을 <이름>_bak_<날짜>로 남깁니다.
+send_models() {
+    local target="$1" file name sha result failed=0
+    for file in "$RELAY_DIR"/*.dxnn "$RELAY_DIR"/*.onnx; do
+        [ -f "$file" ] || continue
+        name=$(basename "$file")
+        [[ "$name" == *_bak_* ]] && continue
+        sha=$(sha256sum "$file" | cut -d' ' -f1)
+        if ssh -n "${SSH_OPTS[@]}" "$target" "cd ~/hjit && echo '$sha  $name' | sha256sum -c --status 2> /dev/null"; then
+            echo "   모델 $name: 이미 같은 파일이 있어 건너뜁니다."
+            continue
+        fi
+        echo "   모델 $name: 보냅니다. ($(( $(stat -c %s "$file") / 1048576 ))MB)"
+        # 임시 파일(.part)로 보내고 sha256이 맞을 때만 바꿉니다.
+        result="cd ~/hjit && cat > '$name.part' && echo '$sha  $name.part' | sha256sum -c --status"
+        result+=" && { [ ! -e '$name' ] || [ -e '${name%.*}_bak_$TODAY.${name##*.}' ]"
+        result+=" || cp -p '$name' '${name%.*}_bak_$TODAY.${name##*.}'; } && mv -f '$name.part' '$name'"
+        if ! ssh "${SSH_OPTS[@]}" "$target" "$result" < "$file"; then
+            echo "   ❌ 모델 $name 보내기 실패. 기존 파일은 그대로입니다."
+            failed=1
+        fi
+    done
+    return $failed
+}
+
+main() {
+    local models=0 arg n target
+    local ok=() failed=()
+    for arg in "$@"; do
+        case "$arg" in
+            --models) models=1 ;;
+            -h|--help) usage; return 0 ;;
+            [1-5]) DEVICES+=("$arg") ;;
+            *) echo "❌ 알 수 없는 값: $arg (호기는 1~5)"; echo; usage; return 1 ;;
+        esac
+    done
+    [ ${#DEVICES[@]} -eq 0 ] && DEVICES=(1)
+
+    update_relay || { echo "❌ GitLab에서 코드를 받지 못했습니다. 단말기는 바꾸지 않았습니다."; return 1; }
+    if [ $models -eq 1 ]; then
+        bash "$RELAY_DIR/download.sh" || { echo "❌ 모델을 받지 못했습니다. 단말기는 바꾸지 않았습니다."; return 1; }
+    fi
+
+    # 한 번 연 SSH 연결을 같이 써서 비밀번호를 단말기마다 한 번만 묻습니다.
+    SSH_DIR=$(mktemp -d) || return 1
+    SSH_OPTS=(-o ConnectTimeout=10 -o ControlMaster=auto -o "ControlPath=$SSH_DIR/%C" -o ControlPersist=300)
+    trap 'for n in "${DEVICES[@]}"; do ssh "${SSH_OPTS[@]}" -O exit "$DEVICE_USER@$(device_ip "$n")" 2> /dev/null; done; rm -rf "$SSH_DIR"' EXIT
+
+    for n in "${DEVICES[@]}"; do
+        target="$DEVICE_USER@$(device_ip "$n")"
+        echo "-> ${n}호기($(device_ip "$n"))에 넣습니다."
+        if send_code "$target" && { [ $models -eq 0 ] || send_models "$target"; }; then
+            ok+=("${n}호기")
+        else
+            echo "   ❌ ${n}호기에 다 넣지 못했습니다."
+            failed+=("${n}호기")
+        fi
+    done
+
+    echo "-----------------------------------------------------"
+    [ ${#ok[@]} -gt 0 ] && echo " ✅ 완료: ${ok[*]} (프로그램을 다시 켜야 새 코드가 적용됩니다)"
+    if [ ${#failed[@]} -gt 0 ]; then
+        echo " ❌ 실패: ${failed[*]}"
+        return 1
+    fi
+}
+
+# 실행 중에 이 파일이 새 버전으로 바뀌어도 문제없도록, 끝까지 읽은 뒤 시작합니다.
+main "$@"
+exit $?

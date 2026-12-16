@@ -19,6 +19,7 @@ HJIT 항만 AI CCTV 단말기 프로그램입니다. 단말기(DeepX NPU 미니P
 | `install_hjit.sh` | 단말기 설치(NPU 드라이버, 패키지, 모델 받기, 자동 실행 서비스 등록) |
 | `download.sh` | 모델 파일(`.dxnn`, `.onnx`) 받기 |
 | `setup_remote.sh` | 원격 접속 설정(Tailscale, VNC, 자동 로그인) |
+| `local_git.sh` | 인터넷이 없는 1~5호기에 코드·모델 넣기(과속 단말기에서 실행) |
 | `test_hjit.py` | 과속 판정 재현 시험 |
 | `plate_dict.txt` | 번호판 글자 사전 |
 | `sounds/` | 경고 음성 |
@@ -40,6 +41,28 @@ bash install_hjit.sh
 - 재설치 시 이미 설치된 Python 패키지와 버전이 일치하는 NPU 펌웨어는 건너뜁니다. NumPy는 1.26.4로 맞춥니다.
 - `bash download.sh`는 중단된 모델 다운로드를 이어 받습니다. SHA-256을 확인한 뒤 기존 모델을 날짜별로 백업하고 교체합니다. 끝날 때 설정에 지정된 모델이 없으면 경고합니다.
 - 평택과 인천의 TOPDOWN 기본 파일명은 모두 `topdown.dxnn`입니다. 시작 로그의 `[MODEL] topdown 클래스`에서 9개와 13개를 구분합니다. 13클래스로 교체할 때 기존 `model_confidences.TOPDOWN`에 `GRAB_SPREADER_20FT`, `GRAB_SPREADER_40FT`, `GRAB_SPREADER_TWIN`이 없으면 `SPREADER`와 같은 점수로 추가합니다. `FLOOR_CONE_GROUP`은 제외합니다.
+
+## 인터넷이 없는 1~5호기에 넣기
+
+1~5호기 단말기는 인터넷이 없어 `git clone`이 되지 않습니다. 인터넷이 되는 과속 단말기가 GitLab에서 받아 현장망으로 넘겨줍니다.
+
+과속 단말기에서 처음 한 번만 받습니다. 실행 중인 `~/hjit`와 다른 폴더입니다.
+
+```bash
+git clone http://100.123.1.173/hudaters_lab1/hjit.git ~/hjit_relay
+```
+
+GitLab에 올린 뒤에는 이것만 실행합니다.
+
+```bash
+bash ~/hjit_relay/local_git.sh              # 1호기
+bash ~/hjit_relay/local_git.sh 1 2          # 1·2호기
+bash ~/hjit_relay/local_git.sh --models 1   # 모델 파일까지(처음 설치할 때)
+```
+
+- 단말기에서 고친 코드가 있으면 덮지 않고 멈춥니다. 설정과 이벤트 기록은 그대로 남습니다.
+- 프로그램을 다시 켜지는 않습니다. 새 코드는 단말기에서 프로그램을 다시 켜야 적용됩니다.
+- NPU 드라이버와 우분투·파이썬 패키지는 넣지 않습니다.
 
 ## 실행
 
