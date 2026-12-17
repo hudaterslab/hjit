@@ -2014,10 +2014,13 @@ def _save_and_send_task(img, img_path, api_img, api_img_path, api_params):
                 # 관제로 보내지 않고 로그만(영상도 _queue_video_upload에서 뺌)
                 RECEIVER_SKIPPED_EVENTS.append(str(event_id))
                 no_vehicle = reason in NO_VEHICLE_STATUS.values()
-                logger.info(f"[SPEEDING API] {'차량 상자가 없어' if no_vehicle else '차량번호가 없어'}({reason}) 관제로 보내지 "
+                bad_format = reason == PLATE_BAD_FORMAT_STATUS
+                logger.info(f"[SPEEDING API] {'차량 상자가 없어' if no_vehicle else '차량번호 형식이 안 맞아' if bad_format else '차량번호가 없어'}"
+                            f"({reason}) 관제로 보내지 "
                             f"않습니다(사진·영상). event_id={event_id}")
                 append_event_audit_record(audit_base, stage="api_send", status="skipped",
-                                          extra={"reason": "no_vehicle_box" if no_vehicle else "no_plate_number",
+                                          extra={"reason": ("no_vehicle_box" if no_vehicle else "plate_bad_format" if bad_format
+                                                            else "no_plate_number"),
                                                  "plate_status": reason})
                 return
             guard = float(SYS_CFG["event_config"][SPEEDING_EVENT].get("same_plate_guard_sec", 60.0))
@@ -9769,7 +9772,8 @@ def finalize_plate(rows):
        예: 5장 중 A 3장, B 2장 → A.
     3) 상태(관제 plateStatus, 참고용): 형식에 맞는 결과의 60% 이상(2장 이상)이 같거나 1장뿐인데 신뢰도 0.9 이상이면 '확정',
        형식은 맞는데 표가 갈리면 '불확실', 형식에 맞는 결과가 없으면 '형식 불일치', 번호판을 못 찾았으면 '미인식'.
-       상태와 상관없이 고른 번호를 보냅니다. 후보별 표는 plr_meta.json final.candidates에 남깁니다."""
+       '형식 불일치'는 번호를 관제로 보내지 않고 ghost 폴더에 남깁니다(plate_number_missing_reason). 그 밖에는 상태와
+       상관없이 고른 번호를 보냅니다. 후보별 표는 plr_meta.json final.candidates에 남깁니다."""
     reads = []
     for r in rows:
         for backend, o in ((r.get("plate") or {}).get("ocr") or {}).items():
@@ -9786,7 +9790,7 @@ def finalize_plate(rows):
     text = max(votes, key=lambda t: votes[t])           # 표 수, 같으면 신뢰도 합
     support = votes[text][0]
     if not valid:
-        status = "형식 불일치"
+        status = PLATE_BAD_FORMAT_STATUS
     else:
         best_conf = max(r["conf"] for r in valid if r["text"] == text)
         status = "확정" if ((support >= 2 and support / float(len(valid)) >= 0.6)
@@ -10388,12 +10392,16 @@ def duplicate_plate_event(cctv_id, text, event_ts, guard_sec):
         return None
 
 
+PLATE_BAD_FORMAT_STATUS = "형식 불일치"     # 읽은 번호가 하나도 차량번호 형식에 안 맞음(finalize_plate)
+
+
 def plate_number_missing_reason(final):
-    """관제로 보낼 차량번호가 없으면 그 까닭(미인식: 번호판 모델이 못 찾음, 멀어지는 차: 읽힌 번호판이 멀어지는 차 것,
+    """관제로 보낼 차량번호가 없으면 그 까닭(형식 불일치: 읽었지만 차량번호 형식이 아님, ghost 폴더에서 확인(12/17),
+    미인식: 번호판 모델이 못 찾음, 멀어지는 차: 읽힌 번호판이 멀어지는 차 것,
     차량 상자 없음: 차량 박스를 못 따라가 레이더 점 근처에서 고른 번호판(drop_boxless_plate),
     확인 필요·과속 대상 아님: 차량 상자가 없는 과속(NO_VEHICLE_STATUS), 시간초과: 번호판 읽기가 api_wait_sec 안에 안 끝남),
     있으면 None."""
-    if (final or {}).get("text"):
+    if (final or {}).get("text") and final.get("status") != PLATE_BAD_FORMAT_STATUS:
         return None
     return (final or {}).get("status") or "시간초과"
 
@@ -10418,8 +10426,8 @@ def resolve_plate_future(event_id, final):
 def speeding_api_objects(objects, final):
     """과속 관제 사진의 detectedObjects(관제 요청 형식):
     [{"box", "label": "speedviolation", "score", "regNo", "plateStatus", "speed"}] (관제가 TOS로 넘김).
-    regNo: 차량번호. 여러 장 다수결 번호를 상태와 상관없이 넣습니다(못 읽었으면 "").
-    plateStatus: 확정 / 불확실 / 형식 불일치 / 미인식(finalize_plate), 번호판 없음(기다리다 시간이 지났거나 못 읽음).
+    regNo: 차량번호. 여러 장 다수결 번호를 넣습니다(못 읽었으면 "").
+    plateStatus: 확정 / 불확실(finalize_plate). 형식 불일치·미인식·번호판 없음은 관제로 보내지 않습니다(plate_number_missing_reason).
     speed: 레이더 판정 속도(측정 구간 중앙값, km/h)."""
     text, status = str((final or {}).get("text") or ""), str((final or {}).get("status") or "번호판 없음")
     return [{"box": o["box"], "label": "speedviolation", "score": o["score"], "regNo": text,
@@ -10437,7 +10445,8 @@ def speeding_api_objects(objects, final):
 #               같은 방향으로 더 가까운 곳에 GHOST_FASTER_KMH 넘게 느린 레이더 점이 있었음(그 차의 허상, GHOST_SAME_DIR_DEG)
 #               (셋 다 이 점에 차량 박스가 붙었어도 안 보냅니다, SpeedingDetector),
 #               같은 차량번호를 방금 보냄(same_plate_guard_sec), 차량 상자가 있어도 관제 전송 꺼짐 시간대(밤)에 남.
-#   "ghost": 그 밖에 안 보낸 것 전부(살펴봐야 할 것, 11/25). 차량 상자는 있었는데 차량번호가 없음: 번호판을 못 찾음(미인식,
+#   "ghost": 그 밖에 안 보낸 것 전부(살펴봐야 할 것, 11/25). 차량 상자는 있었는데 보낼 차량번호가 없음: 읽은 번호가
+#            차량번호 형식에 안 맞음(형식 불일치, 12/17)·번호판을 못 찾음(미인식,
 #            번호판이 없는 야드트럭 포함)·멀어지는 차·차량 상자 없음(drop_boxless_plate)·읽기 실패나 시간초과·원본 추출 실패.
 #            판정 구간에 차량 상자가 안 붙었는데 레이더 점 근처에서 번호판이 잡힘(차량 모델이 차를 놓쳤을 수 있음, 11/26).
 NO_VEHICLE_EVENTS = {}
@@ -10617,11 +10626,13 @@ def run_plr_on_fullres(out_dir, meta):
                 reason = "관제 전송 꺼짐 시간대(밤)에 난 과속입니다"
                 logger.info(f"[EXCLUDED] {reason}({plate_note}). 관제로 보내지 않습니다. event_id={event_id}")
                 final = {"text": "", "status": PLATE_SKIPPED_STATUS}
-            elif not (final or {}).get("text") or event_id in RECEIVER_SKIPPED_EVENTS:
-                # 차량 상자는 있었는데 차량번호가 없어 안 보내는 과속(번호판 못 찾음·멀어지는 차·차량 상자 없음·읽기 실패, 또는
-                # 기다리다 시간이 지나 이미 안 보내기로 함): 규칙이 거른 것이 아니라 살펴봐야 할 것이라 ghost 폴더로 갑니다.
+            elif plate_number_missing_reason(final) or event_id in RECEIVER_SKIPPED_EVENTS:
+                # 차량 상자는 있었는데 보낼 차량번호가 없어 안 보내는 과속(읽은 번호가 형식 불일치·번호판 못 찾음·
+                # 멀어지는 차·차량 상자 없음·읽기 실패, 또는 기다리다 시간이 지나 이미 안 보내기로 함): 규칙이 거른 것이 아니라 살펴봐야 할 것이라 ghost 폴더로 갑니다.
                 mark_unsent_speeding(event_id, "ghost")
-                reason = f"차량번호가 없어({plate_number_missing_reason(final) or '시간초과'}) 관제로 보내지 않는 과속입니다"
+                missing = plate_number_missing_reason(final) or "시간초과"
+                reason = (f"차량번호{' 형식이 안 맞아' if missing == PLATE_BAD_FORMAT_STATUS else '가 없어'}({missing}) "
+                          f"관제로 보내지 않는 과속입니다")
                 logger.warning(f"[GHOST] {reason}(번호판 {(final or {}).get('text') or '-'}). event_id={event_id}")
             if final and final.get("text") and (result or {}).get("api_scene"):
                 final = dict(final, api_scene=result["api_scene"])     # 관제 사진을 원본 장면으로(_save_and_send_task)
