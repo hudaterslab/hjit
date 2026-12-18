@@ -4854,6 +4854,7 @@ LOCK_KIND_EN = {"선적": "LOAD", "선적 운반": "LOAD CARRY", "양하": "DISC
 
 class PlcCpsPoller(PeriodicWorker):
     thread_name = "plc-cps"
+    STATUS_SEC = 60.0   # 연결 상태를 로그에 남기는 주기(초). 스피커 핑(SPEAKER_PING_SEC)처럼 끊기지 않아도 한 줄씩 남깁니다.
 
     def __init__(self, cfg):
         self.url = plc_cps_url(cfg)
@@ -4867,6 +4868,9 @@ class PlcCpsPoller(PeriodicWorker):
         self._failures = 0
         self._last = None
         self._usable = None   # (PLC를 판정에 씀, 차선을 판정에 씀). 바뀔 때만 로그
+        self._stat_at = time.monotonic()   # 연결 상태 로그: 마지막으로 남긴 때, 그 뒤 [성공, 실패] 횟수, 마지막 실패 이유
+        self._stat = [0, 0]
+        self._last_error = None
         self.crane = CraneState(SYS_CFG["crane_state"])
         self._gantry = False
         self.start()
@@ -4890,10 +4894,13 @@ class PlcCpsPoller(PeriodicWorker):
         except Exception as e:
             comm_stat("plc_cps", "failed")
             self._failures += 1
+            self._stat[1] += 1
+            self._last_error = e
             if self._failures == 1:
-                logger.warning(f"[PLC_CPS] 수신 실패(다시 될 때까지 남기지 않음): {e}")
+                logger.warning(f"[PLC_CPS] 수신 실패(이유는 다시 될 때까지 다시 남기지 않음. 연결 상태는 {self.STATUS_SEC:g}초마다): {e}")
         else:
             comm_stat("plc_cps", "ok")
+            self._stat[0] += 1
             if self._failures:
                 logger.info(f"[PLC_CPS] 수신 다시 됨 (연속 실패 {self._failures}회 뒤)")
                 self._failures = 0
@@ -4913,7 +4920,19 @@ class PlcCpsPoller(PeriodicWorker):
             logger.info("[PLC_CPS] 판정에 씀: " + ", ".join(
                 f"{name} {'예' if ok else '아니오(' + state['why'][key] + ')'}"
                 for (key, name), ok in zip((("plc", "PLC"), ("lane", "차선")), usable)))
+        if time.monotonic() - self._stat_at >= self.STATUS_SEC:
+            (logger.warning if self._failures else logger.info)(self.status_text(state))
+            self._stat_at, self._stat = time.monotonic(), [0, 0]
         self._update_crane(state["plc"])
+
+    def status_text(self, state):
+        """연결 상태 로그 한 줄: 지금 수신이 되는지(안 되면 연속 실패 횟수와 이유), 지난 주기의 성공·실패 횟수,
+        PLC·차선 값을 판정에 쓰는지(못 쓰면 이유). 서버는 응답해도 값이 안 바뀌면(크레인 쪽 끊김) 뒤쪽에 드러납니다."""
+        link = (f"수신 안 됨(연속 실패 {self._failures}회: {self._last_error})" if self._failures else "수신 됨")
+        used = ", ".join(f"{name} {'예' if state[key] is not None else '아니오(' + state['why'][key] + ')'}"
+                         for key, name in (("plc", "PLC"), ("lane", "차선")))
+        return (f"[PLC_CPS] 연결 상태: {link} | 최근 {self.STATUS_SEC:g}초 성공 {self._stat[0]} 실패 {self._stat[1]} | "
+                f"판정에 씀: {used}")
 
     def _update_crane(self, plc):
         """크레인 상태를 갱신하고 PLC_CPS_LATEST["crane"]에 넣습니다(통째로 바꿔 넣어 읽는 쪽은 잠금 없이 읽음)."""
