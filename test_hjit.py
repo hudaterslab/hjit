@@ -40,6 +40,7 @@ HERE = Path(__file__).resolve().parent
 TEST_DIR = HERE / "test_videos"               # 재현 묶음(과속 이벤트 폴더)을 넣는 곳
 TEST_RESULT_DIR = HERE / "test_results"       # 결과가 생기는 곳
 CODE_FILE = HERE / "multi_event_hjit.py"      # 검증할 코드
+CODE_MODULES = ("hjit_video.py", "hjit_radar.py", "hjit_plate.py", "hjit_yt.py")
 MODELS_FILE = HERE / "test_hjit_models.json"  # NPU가 없을 때만: dxnn 이름 → pt 표
 PT_DEVICE = "cuda:0"                          # NPU가 없을 때만: pt를 계산할 장치
 WAIT_AFTER_VIDEO_SEC = 180.0                  # 영상이 끝난 뒤 번호판 읽기·전송 판단을 기다리는 최대 시간(초)
@@ -181,7 +182,10 @@ def build_run_dir(bundle, npu):
     if run.exists():
         shutil.rmtree(run)
     run.mkdir(parents=True)
+    # 실행 폴더에 실제 재현에 사용한 코드가 모두 남도록 합니다.
     shutil.copyfile(CODE_FILE, run / "multi_event_hjit.py")
+    for name in CODE_MODULES:
+        shutil.copyfile(HERE / name, run / name)
     for name in ("pose_plate.onnx", "plate_ocr.onnx", "plate_dict.txt"):
         if (HERE / name).exists():
             shutil.copyfile(HERE / name, run / name)

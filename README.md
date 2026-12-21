@@ -16,6 +16,10 @@ HJIT 항만 AI CCTV 단말기 프로그램입니다. 단말기(DeepX NPU 미니P
 | 파일 | 하는 일 |
 |---|---|
 | `multi_event_hjit.py` | 단말기 프로그램 본체 |
+| `hjit_video.py` | 영상 시각 변환, 원본 임시 저장, GStreamer 수신 |
+| `hjit_radar.py` | 레이더 점과 차량 상자 연결, 과속 판정 구간 집계 |
+| `hjit_plate.py` | 번호판 보정, 판독 결과 선택, 레이더 위치 대조 |
+| `hjit_yt.py` | YT 감시 기본값, 위험구역 계산, 정차 차량과 고정 물체 추적 |
 | `install_hjit.sh` | 단말기 설치(NPU 드라이버, 패키지, 모델 받기, 자동 실행 서비스 등록) |
 | `download.sh` | 모델 파일(`.dxnn`, `.onnx`) 받기 |
 | `setup_remote.sh` | 원격 접속 설정(Tailscale, VNC, 자동 로그인) |
@@ -23,6 +27,8 @@ HJIT 항만 AI CCTV 단말기 프로그램입니다. 단말기(DeepX NPU 미니P
 | `test_hjit.py` | 과속 판정 재현 시험 |
 | `plate_dict.txt` | 번호판 글자 사전 |
 | `sounds/` | 경고 음성 |
+
+수동으로 코드를 복사할 때는 `multi_event_hjit.py`와 위의 `hjit_*.py` 네 파일을 같은 버전으로 같은 폴더에 둡니다.
 
 카메라 설정(`cameras.csv`, `cameras.json`), 시스템 설정(`system_config.json`), 모델 파일, 이벤트 기록(`CCTV_EVENT_ALERT/`)은 단말기마다 달라 저장소에 올리지 않습니다.
 
