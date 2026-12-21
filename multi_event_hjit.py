@@ -11251,12 +11251,16 @@ class FrameReader:
             extra += f" pts_lag_ms={lag * 1000:.0f}"
         if self._stream_warn_startup or self._stream_warn_runtime:
             extra += f" hevc_warn_startup={self._stream_warn_startup} hevc_warn_runtime={self._stream_warn_runtime}"
+        extra += self._stream_stats_extra()
         logger.info(
             "[STREAM STATS] CAM:%s mode=%s decode_fps=%.1f read_fps=%.1f dropped=%d dropped_total=%d "
             "pending=%d reconnects=%d%s",
             self.ip, self._decode_mode, frames / elapsed, reads / elapsed, dropped, self._stats_dropped_total,
             pending, max(0, self._decode_restarts - 1), extra
         )
+    def _stream_stats_extra(self):
+        """[STREAM STATS] 줄 끝에 붙일 수신기별 값(없으면 빈 글자)."""
+        return ""
     def get_frame_meta(self, fid):
         """fid에 해당하는 수신 PTS/드롭 정보를 돌려줍니다. 오래되어 밀려났으면 None입니다."""
         with self.lock:
@@ -11390,7 +11394,7 @@ class FrameReader:
             cmd.extend(["-rtsp_transport", "tcp", "-allowed_media_types", "video", "-stimeout", "5000000"])
         cmd.extend([
             "-select_streams", "v:0",
-            "-show_entries", "stream=width,height,codec_name",
+            "-show_entries", "stream=width,height,codec_name,r_frame_rate",
             "-of", "json",
             probe_url,
         ])
@@ -11433,6 +11437,12 @@ class FrameReader:
             stream = streams[0]
             width, height = int(stream.get("width") or 0), int(stream.get("height") or 0)
             codec = str(stream.get("codec_name") or "").strip().lower()
+            # 카메라가 보내는 초당 장수(수신 시작 로그용). 못 읽으면 None.
+            try:
+                num, _, den = str(stream.get("r_frame_rate") or "").partition("/")
+                self._source_fps = float(num) / float(den or 1)
+            except (ValueError, ZeroDivisionError):
+                self._source_fps = None
             if width > 0 and height > 0:
                 return width, height, codec
         except Exception as e:
@@ -11872,6 +11882,7 @@ class PacketFrameReader(FrameReader):
         self._pts_offset_min = None
         self._vaapi_disabled_reason = None
         self._last_stream_info = None
+        self._connected_since = None   # 지금 연결이 첫 프레임을 받은 시각(monotonic)
         self.capture_in_progress = lambda: False
 
         threading.Thread(target=self._run, daemon=True).start()
@@ -11921,6 +11932,23 @@ class PacketFrameReader(FrameReader):
             if pts is None or self._pts_offset_min is None:
                 return None
             return float(pts + self._pts_offset_min)
+    def _stream_stats_extra(self):
+        """연결 유지 시간(up_sec)과 카메라가 실제로 보낸 양(src_kbps, 최근 30초 원본 조각 크기로 계산)."""
+        since, ring_dir = self._connected_since, self._ring_gen_dir
+        if since is None:
+            return ""
+        up = time.monotonic() - since
+        text = f" up_sec={up:.0f}"
+        if ring_dir is None or up < 40.0:
+            return text
+        try:
+            now = time.time()
+            size = sum(e.stat().st_size for e in os.scandir(ring_dir)
+                       if e.name.endswith(".ts") and 1.0 <= now - e.stat().st_mtime < 31.0)
+            text += f" src_kbps={size * 8 / 30.0 / 1000:.0f}"
+        except OSError:
+            pass
+        return text
     def _should_use_ffmpeg_pipe(self):
         # 기존 단말기의 backend가 gstreamer여도 모든 이벤트 카메라는 FFmpeg 직접 연결이 우선입니다.
         return bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
@@ -12092,6 +12120,7 @@ class PacketFrameReader(FrameReader):
         gst_errors = deque(maxlen=3)
         mode = ("gstreamer" if via_gst else "ffmpeg") + ("_vaapi_pipe" if use_vaapi else "_cpu_pipe")
         done = threading.Event()
+        started = time.monotonic()
 
         # FFmpeg의 RTSP 시간 제한은 표준입력 파이프에는 적용되지 않습니다. read()가 막혀도 빠져나옵니다.
         def watch_input():
@@ -12135,8 +12164,17 @@ class PacketFrameReader(FrameReader):
                 source_fr = cv2.cvtColor(yuv_img, cv2.COLOR_YUV2BGR_NV12)
                 yield source_fr, pts, is_key, mode, info, ring_dir
 
-            if state["frames"] == 0:
-                stderr_thread.join(timeout=0.5)
+            # 여기까지 오면 수신이 스스로 끝난 것입니다(프로그램 종료·연결 교체로 닫을 때는 오지 않음).
+            stderr_thread.join(timeout=0.5)
+            if state["frames"] and self.running:
+                # 잘 받다가 끊긴 경우: 얼마나 받았는지와 FFmpeg·GStreamer가 남긴 마지막 오류를 남깁니다.
+                try:
+                    rc = proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    rc = None
+                reason = " | ".join(list(error_lines)[-2:] + list(gst_errors)[-1:]) or "-"
+                logger.warning(f"[CAM:{self.ip}] {mode} 수신이 끊겼습니다. {time.monotonic() - started:.0f}초 동안 "
+                               f"{state['frames']}장 수신, 종료코드={rc}, 마지막 오류: {reason}")
             if state["frames"] == 0 and use_vaapi and state["vaapi_error"] and self.running:
                 # VAAPI 초기화 실패: 같은 FFmpeg 경로의 SW 디코딩으로 전환합니다.
                 self._vaapi_disabled_reason = state["vaapi_error"]
@@ -12179,7 +12217,10 @@ class PacketFrameReader(FrameReader):
                     self._set_decode_pipeline(mode, ring_dir)
                     self.connected = True
                     first = False
-                    logger.info(f"[CAM:{self.ip}] 수신 시작 mode={mode} pts={pts} ring={ring_dir}")
+                    self._connected_since = time.monotonic()
+                    fps = getattr(self, "_source_fps", None)
+                    logger.info(f"[CAM:{self.ip}] 수신 시작 mode={mode} 카메라={info[2]} {info[0]}x{info[1]} "
+                                f"{f'{fps:g}' if fps else '?'}fps pts={pts} ring={ring_dir}")
                 self._publish_frame(self._inference_frame(source_fr), source_fr, pts=pts, is_key=is_key)
                 received = True
                 lag = self.frame_meta.get("pts_lag")
@@ -12227,6 +12268,7 @@ class PacketFrameReader(FrameReader):
         finally:
             self.connected = False
             self._ring_gen_dir = None
+            self._connected_since = None
             stream.close()
             if pool is not None:
                 pool.shutdown(wait=True)
@@ -14020,10 +14062,18 @@ class HealthCheckDaemon:
                 # NPU: 코어 3개 사용률, NPU_MEM: NPU 메모리 사용/전체(못 읽으면 -)
                 npu_util_text = "/".join(f"{u:.0f}%" for u in npu_util) or "-"
                 npu_mem_text = f"{npu_mem[0]:.2f}/{npu_mem[1]:.2f}GiB({npu_mem[2]:.0f}%)" if npu_mem else "-"
+                # RING: 원본 임시 보관 자리(fullres_capture.ring_dir가 있는 곳)의 사용/전체. 가득 차면 수신이 죽습니다.
+                try:
+                    ring_root = Path(SYS_CFG["fullres_capture"]["ring_dir"])
+                    usage = shutil.disk_usage(ring_root if ring_root.exists() else ring_root.parent)
+                    ring_text = f"{usage.used / 1e9:.2f}/{usage.total / 1e9:.1f}GB"
+                except OSError:
+                    ring_text = "-"
                 logger.info(
                     f"📊 [SYSTEM STATUS] API:{api_status} | CAM:{active_cams}/{total_cams} (Zombie:{zombie_cams}) | "
                     f"CPU:{cpu:.1f}% | MEM:{mem:.1f}% | DISK:{disk_free_gb:.1f}/{disk_total_gb:.1f}GB | "
-                    f"TEMP(Sys/NPU):{sys_temp:.1f}'C/{npu_temp:.1f}'C | NPU:{npu_util_text} | NPU_MEM:{npu_mem_text}"
+                    f"TEMP(Sys/NPU):{sys_temp:.1f}'C/{npu_temp:.1f}'C | NPU:{npu_util_text} | NPU_MEM:{npu_mem_text} | "
+                    f"RING:{ring_text}"
                 )
 
             except Exception as e:
