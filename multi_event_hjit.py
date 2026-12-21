@@ -131,40 +131,7 @@ from logging.handlers import TimedRotatingFileHandler, QueueHandler, QueueListen
 import argparse
 import signal
 from pathlib import Path
-
-# 재현 시험처럼 파일 경로로 직접 불러와도 본체와 같은 폴더의 모듈을 먼저 찾습니다.
-PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, PROJECT_ROOT)
-try:
-    from hjit_plate import (
-        PlateFlattener, PLATE_BAD_FORMAT_STATUS, plate_prefix_ok, plate_shape, plate_read_text,
-        finalize_plate, PLR_RADAR_MAX_DT, box_area, detect_plate_tiled, plate_sharpness, plate_touches_edge,
-        pick_plates_for_ocr, roi_search_box, tail_search_box, radar_point_at, vehicle_plate_zone,
-        plate_in_zone, plate_near_radar, plate_on_receding, drop_receding_plate,
-    )
-    from hjit_radar import (
-        SPEEDING_CLASS_NAMES, ID_G_TRUCK, ID_G_CAR, ID_CONTAINER, ID_REACHSTACKER, ID_YARDTRUCK,
-        ID_G_PERSON, ID_PERSON_LOW, TARGET_VEHICLES, SPEEDING_EXCLUDED_CLASSES, GHOST_MIN_BOX_FRAMES,
-        GHOST_FASTER_KMH, GHOST_RANGE_RATIO, HEAD_RANGE_RATIO, GHOST_SLOW_APPROACH_KMH, point_in_polygon,
-        roi_radar_polygon, colocated_projector, box_point_distance, box_band_in_roi, associate_radar_tracks,
-        shared_box_points, shared_box_frames, box_range_ratio, head_box_ratio, radar_approach_kmh,
-        nearer_slower_points, nearer_slower_frames, radar_log_points, radar_log_dropped, vote_event_track,
-        pick_event_box, RADAR_BOX_CLASSES, speeding_box_verdict, speeding_scene,
-        speeding_point_nearer_ghost, speeding_point_far, speeding_box_excluded,
-    )
-    from hjit_video import (
-        WATCHDOG_TIMEOUT, showinfo_time_base, showinfo_seconds, showinfo_filter, PacketRing,
-        MPEGTS_PTS_WRAP_SEC, get_gst, gst_decoder, GstPacketStream, FramePacer,
-    )
-    from hjit_yt import (
-        YT_DEFAULT_CONFIG, yt_height_footprint, _yt_box_area, _yt_intersection, _yt_center, _yt_expand,
-        _yt_point_in_box, _yt_boxes_touch, yt_danger_zone, yt_vision_zone_ratio, yt_lane_polygon,
-        _yt_box_touches_polygon, yt_plc_target, yt_plc_over, _YTObj, yt_unit_head, _yt_pair_heads, _YTUnit,
-        _StaticSpots,
-    )
-finally:
-    sys.path.pop(0)
-
+from dataclasses import dataclass
 try:
     import fcntl  # 리눅스 파이프 크기 조절(영상 수신기). 윈도우에는 없습니다.
 except ImportError:
@@ -179,6 +146,7 @@ EVENT_AUDIT_LOCK = threading.Lock()
 # ==========================================
 # [1] 시스템 기본 설정 및 상수
 # ==========================================
+PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 CONFIG_COMMON_FILE = os.path.join(PROJECT_ROOT, "system_config.json")
 CONFIG_CAMERAS_FILE = os.path.join(PROJECT_ROOT, "cameras.json")
 CAMERA_LIST_FILE = os.path.join(PROJECT_ROOT, "cameras.csv")
@@ -186,9 +154,29 @@ EVENT_ROOT_DIR = os.path.join(PROJECT_ROOT, "CCTV_EVENT_ALERT")
 
 SCREEN_WIDTH = 1280
 SCREEN_HEIGHT = 720
+WATCHDOG_TIMEOUT = 30.0
 # 과속 측정용 PTS 평활 구간(프레임 수). 카메라 PTS의 미세 흔들림을 평균으로 상쇄합니다.
 PTS_SMOOTH_WINDOW = 15
 
+# 과속 카메라 모델(speeding.dxnn, models.MAIN_V2) 클래스 번호입니다. 사람·차량 번호는 다른 모델(topdown) 검출을
+# 사진 가리기에 넘길 때도 공통 번호로 씁니다.
+# 6·7번(사람·하반신)은 지금 모델(6클래스)에 없어 이름을 비워 둔 자리입니다. 사람·하반신이 든 8클래스 모델을 넣을 때
+# 이름을 채우고 model_confidences.MAIN_V2에 기준을 적으면 과속 사진의 얼굴 가리기가 다시 됩니다(그 전에는 사람 상자가
+# 없어 과속 사진은 얼굴을 가리지 않습니다).
+SPEEDING_CLASS_NAMES = ("trunklinetruck", "normalvehicle", "container", "reachstacker", "yardtruck", "plate", "", "")
+ID_G_TRUCK = 0        # trunklinetruck
+ID_G_CAR = 1          # normalvehicle
+ID_CONTAINER = 2      # container
+ID_REACHSTACKER = 3   # reachstacker
+ID_YARDTRUCK = 4      # yardtruck
+# 5번(plate)은 원본 영상 전용 모델에서 별도로 검출하므로 비워 둡니다.
+ID_G_PERSON = 6       # person(지금 모델에는 없는 자리)
+ID_PERSON_LOW = 7     # lowerbody(지금 모델에는 없는 자리)
+# 과속 대상 차량: 레이더 점이 이 상자에 붙은 과속만 관제로 보냅니다(야드트럭도 대상, 11/25).
+TARGET_VEHICLES = [ID_G_CAR, ID_G_TRUCK, ID_YARDTRUCK]
+# 과속 대상이 아닌 물체: 레이더 점이 이 상자에 붙으면 과속으로 보지 않습니다(리치스태커는 단속 대상이 아니고,
+# 컨테이너에 붙은 점은 레이더 값이 튄 것). 관제로 보내지 않고 excluded 폴더에 남깁니다(speeding_box_verdict).
+SPEEDING_EXCLUDED_CLASSES = (ID_CONTAINER, ID_REACHSTACKER)
 
 # ------------------------------------------------------------
 # 항만 이벤트: Backreach, 과속(speeding), YT 헤드압착(yt_head_crush, yt_zone_person)
@@ -797,6 +785,44 @@ os.makedirs(LOG_DIR, exist_ok=True)
 # 파일 로그는 늘 DEBUG까지, 콘솔은 INFO까지 남깁니다(main에서 디버그 출력을 켜면 콘솔도 DEBUG).
 logger = logging.getLogger("CCTV_SYSTEM")
 logger.setLevel(logging.DEBUG)
+
+
+_SHOWINFO_FILTER = None
+
+
+# showinfo 한 줄: "n: 12 pts: 21756738558 pts_time:241742 ...". pts_time 글자는 유효숫자 6자리로만 찍혀, 프로그램을 켠 지
+# 1만 초(2.8시간)가 넘으면 0.1초, 10만 초(27.8시간)가 넘으면 1초 단위로 뭉개집니다(같은 초의 프레임 시각이 모두 같아져
+# 레이더·차량 상자·원본 사진의 시각 맞춤이 어긋남). 그래서 시각은 정수 pts × 시간 단위로 계산합니다.
+# 시간 단위는 showinfo가 처음에 한 번 찍는 "config in time_base: 1/90000" 줄에서 읽습니다.
+SHOWINFO_TIME_BASE_RE = re.compile(r"Parsed_showinfo.*?config in time_base:\s*(\d+)/(\d+)")
+
+
+def showinfo_time_base(line):
+    """showinfo의 시간 단위 줄이면 그 값(초, 예 1/90000), 아니면 None."""
+    m = SHOWINFO_TIME_BASE_RE.search(line)
+    return int(m.group(1)) / float(m.group(2)) if m and int(m.group(2)) else None
+
+
+def showinfo_seconds(pts, pts_time, time_base):
+    """showinfo 프레임 줄의 시각(초): 정수 pts × 시간 단위. 시간 단위 줄을 못 읽었으면 pts_time 글자를 그대로 씁니다."""
+    return int(pts) * time_base if time_base else float(pts_time)
+
+
+def showinfo_filter():
+    """PTS를 얻는 showinfo 필터. 기본값은 프레임마다 모든 픽셀의 체크섬·평균·표준편차를 계산해
+    1080p 10fps에서 ffmpeg 하나에 CPU 17%를 더 씁니다(2026-10-20 146: 39% → 23%). checksum 옵션(FFmpeg 4.4+)이 있으면 끕니다."""
+    global _SHOWINFO_FILTER
+    if _SHOWINFO_FILTER is None:
+        try:
+            out = subprocess.run(["ffmpeg", "-hide_banner", "-h", "filter=showinfo"],
+                                 capture_output=True, text=True, timeout=10).stdout
+            _SHOWINFO_FILTER = "showinfo=checksum=0" if re.search(r"^\s*checksum\b", out, re.M) else "showinfo"
+        except Exception:
+            _SHOWINFO_FILTER = "showinfo"
+        logger.info(f"[DECODE] PTS 필터: {_SHOWINFO_FILTER}")
+    return _SHOWINFO_FILTER
+
+
 formatter = logging.Formatter('%(asctime)s | %(levelname)-7s | [%(funcName)s] %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
 
 log_filename = datetime.datetime.now().strftime("cctv_%Y%m%d.log")
@@ -3778,6 +3804,54 @@ class RadarSpeedJudge:
         return rows
 
 
+def point_in_polygon(poly, x, y):
+    inside, n = False, len(poly)
+    for i in range(n):
+        (x1, y1), (x2, y2) = poly[i], poly[(i + 1) % n]
+        if (y1 > y) != (y2 > y) and x < (x2 - x1) * (y - y1) / ((y2 - y1) or 1e-12) + x1:
+            inside = not inside
+    return inside
+
+
+def roi_radar_polygon(roi_norm, rc):
+    """카메라 ROI(정규화 화면 좌표)를 레이더 지면 좌표 다각형 [[x, y], ...]으로 바꿉니다(호모그래피의 역변환).
+    호모그래피가 없거나 보정이 망가졌으면(거의 특이 행렬, 정상 보정은 조건수 1e4 안팎) None.
+    ROI 꼭짓점이 레이더 뒤쪽이나 수평선 너머로 가도(화면 전체 ROI 등) None입니다. rc: 그 레이더 보정값(radar_camera_cfg)."""
+    H, size = rc.get("homography"), rc.get("image_size")
+    if not H or not size or not roi_norm or len(roi_norm) < 3:
+        return None
+    H = np.asarray(H, dtype=np.float64).reshape(3, 3)
+    if not np.all(np.isfinite(H)) or np.linalg.cond(H) > 1e7:
+        return None
+    Hi = np.linalg.inv(H)
+    pts = [Hi @ np.array([float(px) * float(size[0]), float(py) * float(size[1]), 1.0]) for px, py in roi_norm]
+    if any(abs(p[2]) < 1e-12 for p in pts) or len({bool(p[2] > 0) for p in pts}) != 1:
+        return None
+    poly = [[round(float(p[0] / p[2]), 2), round(float(p[1] / p[2]), 2)] for p in pts]
+    return poly if all(x > 0 for x, _ in poly) else None
+
+
+def colocated_projector(col, shape, reflector_z=0.5):
+    """카메라·레이더가 위아래로 붙어 같은 정면을 볼 때의 기하 투영."""
+    size = col.get("image_size") or [shape[1], shape[0]]
+    s = shape[1] / float(size[0])
+    f = float(col["f_px"]) * s
+    cx, cy = shape[1] / 2.0, shape[0] / 2.0
+    yaw, pitch = math.radians(float(col.get("yaw_deg", 0.0))), math.radians(float(col.get("pitch_deg", 0.0)))
+    cam_h = float(col.get("cam_height_m", 1.7))
+
+    def project(x, y):
+        x, y = float(x), float(y)
+        if x <= 0.5:
+            return None
+        az = math.atan2(y, x) - yaw
+        el = math.atan2(cam_h - reflector_z, x) - pitch  # pitch: 카메라 광축 하향각(+)
+        if abs(az) >= math.radians(85) or abs(el) >= math.radians(85):
+            return None
+        return cx - f * math.tan(az), cy + f * math.tan(el)
+    return project
+
+
 def radar_camera_projector(shape, rc=None):
     """레이더 지면 (x, y) → 지금 추론 프레임 픽셀 (u, v) 함수.
     호모그래피가 있으면 그것을, 없으면 같은 정면 기하 모델(radar_camera.colocated)을 씁니다. 둘 다 없으면 None.
@@ -3799,6 +3873,19 @@ def radar_camera_projector(shape, rc=None):
             return None
         return float(v[0] / v[2] * sx), float(v[1] / v[2] * sy)
     return project
+
+
+def box_point_distance(t, u, v):
+    """레이더 점(u, v)과 차량 박스 '하단 띠'의 거리(px). 점이 띠 안이면 0.
+    띠 = 가로는 박스 폭, 세로는 박스 높이의 하단 35% ~ 박스 아래 30%까지.
+    레이더 대표점은 가까운 차일수록(특히 큰 트럭) 박스 하단보다 아래로 찍히고 좌우로도 흔들리므로,
+    하단 중앙 한 점까지의 거리 대신 이 띠까지의 거리로 비교합니다."""
+    x1, y1, x2, y2 = (float(c) for c in t[:4])
+    h = max(1.0, y2 - y1)
+    top, bottom = y2 - 0.35 * h, y2 + 0.30 * h
+    dx = 0.0 if x1 <= u <= x2 else min(abs(u - x1), abs(u - x2))
+    dy = 0.0 if top <= v <= bottom else min(abs(v - top), abs(v - bottom))
+    return math.hypot(dx, dy)
 
 
 def box_ground_range(box, shape, rc=None):
@@ -3829,6 +3916,211 @@ def projection_focal_px(frame_shape, rc=None):
         return None
     size = col.get("image_size") or [frame_shape[1], frame_shape[0]]
     return float(col["f_px"]) * frame_shape[1] / float(size[0])
+
+
+def size_consistent(t, row, focal_px):
+    """박스 폭이 레이더 거리에서 차 한 대(폭 1.8m의 0.4~4배)로 보일 만한 크기인지(focal_px가 None이면 검사 안 함)."""
+    if focal_px is None:
+        return True
+    rng = max(1.0, math.hypot(float(row['x_m']), float(row['y_m'])))
+    ratio = (float(t[2]) - float(t[0])) / (focal_px * 1.8 / rng)
+    return 0.4 <= ratio <= 4.0
+
+
+def box_band_in_roi(t, roi_poly):
+    """차량 박스 하단 띠(박스 높이 아래 35%)가 ROI(단속 차로, 추론 프레임 px 다각형)에 조금이라도 걸치는지.
+    ROI가 없으면(점 3개 미만) True. 가까이 와서 박스 아래가 ROI 밖으로 나간 차도 띠 위쪽이 걸치면 인정합니다."""
+    if roi_poly is None or len(roi_poly) < 3:
+        return True
+    poly = [(float(q[0]), float(q[1])) for q in roi_poly]
+    x1, y1, x2, y2 = (float(c) for c in t[:4])
+    h = max(1.0, y2 - y1)
+    return any(point_in_polygon(poly, x1 + fx * (x2 - x1), y2 - fy * h)
+               for fy in (0.0, 0.175, 0.35) for fx in (0.0, 0.25, 0.5, 0.75, 1.0))
+
+
+def associate_radar_tracks(tracks, track_map, radar_rows, project, gate_px, extra_tracks=None, frame_shape=None,
+                           focal_px=None, roi_poly=None, classes=TARGET_VEHICLES):
+    """투영한 레이더 점을 gate_px 이내에서 가장 가까운 차량 박스(하단 띠, box_point_distance) 하나에 붙입니다(박스 하나에 점 하나).
+    그 박스를 더 가까운 다른 점이 차지하면 다른 박스로 보내지 않고 짝 없이 둡니다(그 박스의 옆 점, shared_box_points).
+    옆 박스와 억지로 짝지으면 한 차에 찍힌 두 번째 점(레이더 허상)이 옆 컨테이너·옆 차에 붙습니다.
+    extra_tracks: tracks(움직이는 차량)와 짝이 안 된 점은, 정지로 보였던 박스라도 점이 하단 띠 안에 있으면 연결
+    (멀리서 천천히 다가오는 큰 차는 박스가 거의 안 움직여 정지로 오판되기 때문).
+    frame_shape: 주면 화면 밖으로 투영된 점(센서 옆을 지나가는 차 등)은 연결하지 않습니다.
+    focal_px: 주면 박스 크기가 레이더 거리와 맞지 않는 쌍은 연결하지 않습니다(size_consistent).
+    roi_poly: 주면(추론 프레임 px 다각형, 단속 차로) 하단 띠가 ROI에 걸친 박스만 연결합니다(box_band_in_roi).
+    classes: 연결할 박스 클래스(기본 과속 대상 차량). 과속 판정은 RADAR_BOX_CLASSES(대상이 아닌 물체 포함)를 넘겨,
+    레이더 점이 컨테이너 등에 더 가까우면 차량 대신 그 박스에 붙게 합니다.
+    반환: {rgb tid: (row, (u, v))}, 그리고 모든 행의 투영점 [(row, (u, v))]."""
+    projected = []
+    for row in radar_rows:
+        uv = project(row['x_m'], row['y_m'])
+        if uv is not None:
+            projected.append((row, uv))
+    if frame_shape is not None:
+        fh, fw = frame_shape[:2]
+        usable = [i for i, (_, uv) in enumerate(projected) if -0.02 * fw <= uv[0] <= 1.02 * fw and uv[1] <= 1.15 * fh]
+    else:
+        usable = list(range(len(projected)))
+
+    def pairs(cands, gate):
+        out = []
+        for t in cands:
+            tid = int(t[4])
+            if track_map.get(tid) not in classes:
+                continue
+            if roi_poly is not None and not box_band_in_roi(t, roi_poly):
+                continue
+            bx, by = (float(t[0]) + float(t[2])) / 2.0, float(t[3])
+            for i in usable:
+                uv = projected[i][1]
+                d = box_point_distance(t, uv[0], uv[1])
+                if d <= gate and size_consistent(t, projected[i][0], focal_px):
+                    # 띠가 겹치는 박스끼리는 하단 중앙에 더 가까운 쪽 우선
+                    out.append((d, math.hypot(uv[0] - bx, uv[1] - by), tid, i))
+        return out
+    matched, used_tids, used_rows = {}, set(), set()
+
+    def take(cands):
+        """점마다 가장 가까운 박스 하나만 후보로 두고, 박스마다 가장 가까운 점을 붙입니다. 후보가 있었던 점들을 돌려줍니다."""
+        nearest = {}
+        for c in sorted(cands):
+            nearest.setdefault(c[3], c)
+        for d, _, tid, i in sorted(nearest.values()):
+            if tid in used_tids or i in used_rows:
+                continue
+            used_tids.add(tid)
+            used_rows.add(i)
+            matched[tid] = projected[i]
+        return set(nearest)
+    # 가장 가까운 박스를 다른 점에 내준 점(bumped)은 정지로 보였던 박스(extra_tracks)에도 붙이지 않습니다.
+    bumped = take(pairs(tracks, gate_px)) - used_rows
+    if extra_tracks is not None and len(extra_tracks):
+        moving_ids = {int(t[4]) for t in tracks}
+        take([c for c in pairs([t for t in extra_tracks if int(t[4]) not in moving_ids], 0.0) if c[3] not in bumped])
+    return matched, projected
+
+
+def shared_box_points(tracks, matched, projected, gate_px):
+    """박스에 못 붙은 레이더 점 가운데, 다른 레이더 점이 붙은 박스의 하단 띠 gate_px 안에 있는 것
+    [(row, 그 박스 tid, 그 박스에 붙은 점 row)]. 박스는 1:1이라 가까운 점 하나만 붙고, 나머지 점이 여기에 나옵니다
+    (차 한 대를 레이더가 점 둘로 잡은 경우 등). tracks·matched·projected: associate_radar_tracks에 넘긴 박스와 그 결과."""
+    held = {id(row) for row, _ in matched.values()}
+    boxes = {int(t[4]): t for t in tracks if int(t[4]) in matched}
+    out = []
+    for row, uv in projected:
+        if id(row) in held:
+            continue
+        near = [(box_point_distance(t, uv[0], uv[1]), tid) for tid, t in boxes.items()]
+        near = [x for x in near if x[0] <= gate_px]
+        if near:
+            tid = min(near)[1]
+            out.append((row, tid, matched[tid][0]))
+    return out
+
+
+def _event_window(ev, offset):
+    """측정 시작 0.5초 전부터 판정 0.2초 뒤까지, 카메라 시각 기준입니다."""
+    t0 = float(ev['window_arrival'][0]) + offset - 0.5
+    t1 = float(ev['decision_arrival']) + offset + 0.2
+    return t0, t1
+
+
+def _event_votes(ev, votes, offset):
+    """판정 구간에 속한 같은 레이더 ID의 기록을 고릅니다."""
+    t0, t1 = _event_window(ev, offset)
+    return [v for v in list(votes or []) if v[1] == ev['radar_id'] and t0 <= v[0] <= t1]
+
+
+def shared_box_frames(ev, shared_votes, offset):
+    """판정 구간(vote_event_track과 같은 구간) 동안 이 레이더 점이 다른 레이더 점과 한 박스에 함께 걸려 있던 기록
+    (이 점이 박스에 붙었든 옆에 있었든) → (프레임 수, 가장 자주 함께 걸린 박스의 클래스,
+    그 박스의 가장 느린 점보다 빨랐던 정도 km/h 중앙값).
+    shared_votes: 프레임마다 적어 둔 [(카메라 시각, 레이더 id, 박스 tid, 박스 클래스, 가장 느린 점과의 속도 차 km/h), ...]
+    (Camera.assoc_shared). 기록이 없으면 (0, None, None)."""
+    rows = _event_votes(ev, shared_votes, offset)
+    if not rows:
+        return 0, None, None
+    classes = [v[3] for v in rows]
+    diffs = sorted(v[4] for v in rows)
+    return len(rows), max(set(classes), key=classes.count), diffs[len(diffs) // 2]
+
+
+def box_range_ratio(ev, range_votes, offset):
+    """판정 구간(vote_event_track과 같은 구간) 동안 '이 레이더 점의 거리 ÷ 그 점이 붙은 박스의 지면 거리'
+    → (프레임 수, 중앙값). 진짜 차의 점이면 1에 가깝고(현장 기록 1.02~1.17), 허상은 같은 차보다 멀리 찍혀 큽니다(1.6).
+    range_votes: 프레임마다 적어 둔 [(카메라 시각, 레이더 id, 거리 비율), ...](Camera.assoc_range). 기록이 없으면 (0, None)."""
+    vals = sorted(v[2] for v in _event_votes(ev, range_votes, offset))
+    return (len(vals), vals[len(vals) // 2]) if vals else (0, None)
+
+
+def head_box_ratio(ev, head_votes, offset):
+    """판정 구간(vote_event_track과 같은 구간) 동안, 컨테이너 등 대상이 아닌 상자에 붙은 이 레이더 점 바로 옆에 있던
+    차량 박스(트럭 헤드)와의 '점 거리 ÷ 그 박스의 지면 거리' → (프레임 수, 중앙값, 가장 자주 나온 그 박스 tid).
+    컨테이너를 실은 트럭의 진짜 점은 헤드 바로 옆 바닥에 찍혀 1에 가깝고(12/8~10 현장 4건 1.07~1.18), 허상은 같은 차보다
+    멀리(1.98~2.51) 또는 다른 가까운 차 옆에(0.47~0.89) 찍힙니다.
+    head_votes: 프레임마다 적어 둔 [(카메라 시각, 레이더 id, 차량 박스 tid, 거리 비율), ...](Camera.assoc_head).
+    기록이 없으면 (0, None, None)."""
+    rows = _event_votes(ev, head_votes, offset)
+    if not rows:
+        return 0, None, None
+    vals, tids = sorted(v[3] for v in rows), [v[2] for v in rows]
+    return len(rows), vals[len(vals) // 2], max(set(tids), key=tids.count)
+
+
+def radar_approach_kmh(hist, rows, t):
+    """레이더 점마다 거리 변화로 잰 다가오는 속도(km/h, 멀어지면 음수) → {레이더 id: 속도 또는 None}.
+    hist: {레이더 id: deque[(레이더 프레임 도착 시각, 거리 m)]}(Camera.radar_range_hist, 여기서 갱신). 최근 GHOST_APPROACH_SEC초의
+    거리 변화로 재고, 기록이 그 절반도 안 되면 None(아직 모름). 같은 id가 1초 넘게 끊겼거나 거리가 5m 넘게 튀면 다른 물체로 보고
+    새로 잽니다. 레이더가 보고한 속도는 멈춘 점에도 4~20km/h로 찍히는 일이 있어(11/16 녹화) 거리 변화로 잽니다."""
+    out = {}
+    for r in rows:
+        rid, rng = int(r['radar_id']), math.hypot(r['x_m'], r['y_m'])
+        h = hist.get(rid)
+        if h is None or t < h[-1][0] or t - h[-1][0] > 1.0 or abs(rng - h[-1][1]) > 5.0:
+            h = hist[rid] = deque()
+        if not h or t > h[-1][0]:
+            h.append((t, rng))
+        while t - h[0][0] > GHOST_APPROACH_SEC:
+            h.popleft()
+        span = h[-1][0] - h[0][0]
+        out[rid] = (h[0][1] - h[-1][1]) / span * 3.6 if span >= GHOST_APPROACH_SEC / 2 else None
+    for rid in [k for k, h in hist.items() if t - h[-1][0] > 1.0]:
+        del hist[rid]
+    return out
+
+
+def nearer_slower_points(rows, approach):
+    """레이더 점마다, 같은 방향(레이더에서 본 방위 차 GHOST_SAME_DIR_DEG 이내)으로 더 가까운 곳(이 점의 거리가 그 점 거리의
+    GHOST_RANGE_RATIO배 초과)에 있는, 실제로 다가오는 점(approach: radar_approach_kmh, GHOST_SLOW_APPROACH_KMH 이상) 가운데
+    가장 느린 점을 찾습니다 → [(점 row, 그 점보다 빠른 정도 km/h, 그 느린 점 row), ...]. 그런 점이 없으면 빠집니다.
+    레이더 허상은 진짜 점과 같은 방향에 더 멀리·더 빠르게 찍힙니다(11/20~26 현장 기록: 거리 1.5~2.8배, 10~25km/h 빠름).
+    앞차를 바짝 따라온 진짜 차는 거리가 1.0~1.1배라 여기에 안 걸립니다. 멈춰 있거나 멀어지는 점은 진짜 차가 아니라서
+    기준으로 삼지 않습니다(11/16 녹화: 19m에 멈춘 점·천천히 멀어지는 점 때문에 진짜 과속 2건이 허상으로 걸러짐)."""
+    out = []
+    for r in rows:
+        rng, az = math.hypot(r['x_m'], r['y_m']), math.atan2(r['y_m'], r['x_m'])
+        near = [q for q in rows if q is not r and (approach.get(int(q['radar_id'])) or 0.0) >= GHOST_SLOW_APPROACH_KMH
+                and math.hypot(q['x_m'], q['y_m']) * GHOST_RANGE_RATIO < rng
+                and abs(math.degrees(az - math.atan2(q['y_m'], q['x_m']))) <= GHOST_SAME_DIR_DEG]
+        if near:
+            slow = min(near, key=lambda q: float(q['speed_kmh']))
+            out.append((r, float(r['speed_kmh']) - float(slow['speed_kmh']), slow))
+    return out
+
+
+def nearer_slower_frames(ev, nearer_votes, offset):
+    """판정 구간(vote_event_track과 같은 구간) 동안 이 레이더 점이, 같은 방향으로 더 가까운 곳의 점보다 GHOST_FASTER_KMH 넘게
+    빨랐던 기록 → (프레임 수, 빠른 정도 km/h 중앙값, 가장 자주 나온 그 느린 점 id, 그 점 속도 중앙값).
+    nearer_votes: 프레임마다 적어 둔 [(카메라 시각, 레이더 id, 빠른 정도, 느린 점 id, 느린 점 속도), ...](Camera.assoc_nearer).
+    기록이 없으면 (0, None, None, None)."""
+    rows = [v for v in _event_votes(ev, nearer_votes, offset) if v[2] > GHOST_FASTER_KMH]
+    if not rows:
+        return 0, None, None, None
+    diffs, ids = sorted(v[2] for v in rows), [v[3] for v in rows]
+    top = max(set(ids), key=ids.count)
+    speeds = sorted(v[4] for v in rows if v[3] == top)
+    return len(rows), diffs[len(diffs) // 2], top, speeds[len(speeds) // 2]
 
 
 class RadarCameraCalibrationRecorder:
@@ -3880,6 +4172,113 @@ class RadarCameraCalibrationRecorder:
         self._write({"type": "camera", "time": self._wall_time(t_cam),
                      "cam": str(camera_key), "t": t_cam, "pts": pts, "tid": int(track[4]),
                      "box": [x1, y1, x2, y2], "uv": [(x1 + x2) / 2.0, y2], "shape": [int(shape[0]), int(shape[1])]})
+
+
+def radar_log_points(rows, project, matched):
+    """분석용(.infer.jsonl "radar") 레이더 점: 차로 안이거나 움직이는(3km/h 이상) 점만
+    [레이더 id, 거리 m, x, y, 속도 km/h, 차로 안, 화면 u, v, 붙은 박스 tid]. matched: associate_radar_tracks 결과."""
+    tid_of = {int(row['radar_id']): int(tid) for tid, (row, _) in matched.items()}
+    points = []
+    for r in rows:
+        if not r['in_zone'] and abs(float(r['speed_kmh'])) < 3.0:
+            continue
+        x, y = float(r['x_m']), float(r['y_m'])
+        uv = project(x, y) if project is not None else None
+        points.append([int(r['radar_id']), round(math.hypot(x, y), 1), round(x, 2), round(y, 2),
+                       round(float(r['speed_kmh']), 1), bool(r['in_zone'])]
+                      + ([round(float(uv[0]), 1), round(float(uv[1]), 1)] if uv is not None else [None, None])
+                      + [tid_of.get(int(r['radar_id']))])
+    return points
+
+
+def radar_log_dropped(frame):
+    """분석용(.infer.jsonl "radar") 레이더가 보냈지만 버린 물체(status 0이 아님, 업체 정의 2 = 가드레일).
+    dropped_n = 그 프레임에서 버린 개수, dropped = 그중 움직이는(3km/h 이상) 것만 [레이더 id, 거리 m, x, y, 속도 km/h, status].
+    진짜 가드레일은 멈춰 있어 움직이는 것만 적습니다. 판정·화면·관제 전송에는 쓰지 않습니다
+    (레이더가 차를 놓친 동안 그 차가 가드레일로 왔는지 확인용)."""
+    if frame is None:
+        return {}
+    rows = frame.get('dropped') or []
+    moving = []
+    for o in rows:
+        kmh = float(o['speed_mps']) * 3.6
+        if kmh >= 3.0:
+            x, y = float(o['x_m']), float(o['y_m'])
+            moving.append([int(o['id']), round(math.hypot(x, y), 1), round(x, 2), round(y, 2), round(kmh, 1), int(o['status'])])
+    return {"dropped_n": len(rows), "dropped": moving}
+
+
+def vote_event_track(ev, votes, offset):
+    """판정 구간(측정 구간 시작 0.5초 전 ~ 판정 0.2초 뒤) 동안 이 레이더 점이 붙었던 박스 tid 표
+    → (다수 tid 또는 None, {tid: 표}). 1등이 3표 이상이고 전체의 60% 이상이어야 다수 tid입니다.
+    votes: 프레임마다 적어 둔 연결 [(카메라 시각, 레이더 id, 박스 tid, 박스 클래스), ...](Camera.assoc_votes)."""
+    if not votes:
+        return None, {}
+    t0, t1 = _event_window(ev, offset)
+    counts = {}
+    for ct, rid, tid, _ in list(votes):
+        if rid == ev['radar_id'] and t0 <= ct <= t1:
+            counts[tid] = counts.get(tid, 0) + 1
+    if not counts:
+        return None, {}
+    tid, n = max(counts.items(), key=lambda kv: kv[1])
+    if n >= 3 and n / float(sum(counts.values())) >= 0.6:
+        return tid, counts
+    return None, counts
+
+
+def pick_event_box(voted, counts, single, live):
+    """과속 이벤트의 레이더 점이 붙은 박스를 고릅니다 → (박스 tid 또는 None, 고른 방법).
+    voted·counts: 판정 구간 다수결(vote_event_track), single: 판정 순간 한 프레임 연결(박스 하단 띠 + 레이더 거리-박스
+    크기 검사, 없으면 None), live: 지금 화면의 박스 {tid: track}.
+    - "vote": 다수결 박스가 지금 화면에 있고, 한 프레임 연결도 있거나 그 박스 표가 6개 이상
+    - "frame": 위가 아니고, 한 프레임 연결이 있으며 표가 없거나 그 박스가 표 1등
+    - "conflict": 한 프레임 연결이 표 1등과 달라 고르지 않음(tid None)
+    - None: 한 프레임 연결도 믿을 다수결도 없음(tid None)"""
+    if voted is not None and voted in live and (single is not None or counts.get(voted, 0) >= 6):
+        return voted, "vote"
+    if single is not None and (not counts or single == max(counts, key=counts.get)):
+        return single, "frame"
+    return None, ("conflict" if single is not None else None)
+
+
+# 과속 판정에서 레이더 점을 붙여 보는 박스: 과속 대상 차량 + 대상이 아닌 물체
+RADAR_BOX_CLASSES = (*TARGET_VEHICLES, *SPEEDING_EXCLUDED_CLASSES)
+
+
+def speeding_box_verdict(assoc_tid, counts, class_of):
+    """레이더 과속 이벤트에 붙은 박스로 관제에 보낼지 정합니다.
+    assoc_tid: 다수결·한 프레임 연결로 고른 박스(없으면 None), counts: 판정 구간 {박스 tid: 붙은 프레임 수},
+    class_of(tid): 그 박스의 클래스 번호.
+    - 고른 박스가 승용차·트럭·야드트럭이면 그 차의 과속입니다(보냄).
+    - 고른 박스가 컨테이너·리치스태커면 과속으로 보지 않습니다(안 보냄, 그 이름을 돌려줌).
+    - 고른 박스가 없으면, 판정 구간에 차량 박스가 GHOST_MIN_BOX_FRAMES 프레임 이상 붙었을 때만 차가 있었던 것으로
+      봅니다. 그만큼 안 붙었으면 과속으로 보지 않습니다(안 보냄, ghost·excluded는 no_vehicle_kind가 가름).
+    반환 (과속 차량 박스 tid 또는 None, 대상이 아닌 물체 이름 또는 None, 차량 박스 프레임 수,
+          대상이 아닌 박스 프레임 수, 보낼 차가 있었는지)."""
+    target = max((n for tid, n in counts.items() if class_of(tid) in TARGET_VEHICLES), default=0)
+    others = {tid: n for tid, n in counts.items() if class_of(tid) in SPEEDING_EXCLUDED_CLASSES}
+    other = max(others.values(), default=0)
+    excluded = None
+    if assoc_tid is not None and class_of(assoc_tid) in SPEEDING_EXCLUDED_CLASSES:
+        excluded, assoc_tid = SPEEDING_CLASS_NAMES[class_of(assoc_tid)], None
+    elif assoc_tid is None and target < GHOST_MIN_BOX_FRAMES <= other:
+        excluded = SPEEDING_CLASS_NAMES[class_of(max(others, key=others.get))]
+    has_vehicle = excluded is None and (assoc_tid is not None or target >= GHOST_MIN_BOX_FRAMES)
+    return assoc_tid, excluded, target, other, has_vehicle
+
+
+def speeding_scene(tracks, track_map, radar_log, radar_id, box_tid):
+    """과속 판정 순간의 화면(추론 프레임 좌표). 안 보낸 과속의 증거 사진에 그립니다(make_unsent_evidence_image).
+    boxes: 레이더 점을 붙여 보는 박스 전부 [x1, y1, x2, y2, 종류 이름, tid], points: 레이더 점 전부 [레이더 id, 화면 u, v,
+    속도 km/h, 붙은 박스 tid], box_tid: 이 과속의 레이더 점이 붙은 박스(못 골랐으면 다른 점과 함께 걸린 박스, 그것도 없으면
+    None), same_box: 그 점과 한 박스에 걸린 다른 레이더 점 id. radar_log: 이 프레임 레이더 기록(Camera.radar_log)."""
+    boxes = [[int(t[0]), int(t[1]), int(t[2]), int(t[3]), SPEEDING_CLASS_NAMES[track_map[int(t[4])]], int(t[4])]
+             for t in tracks if track_map.get(int(t[4])) in RADAR_BOX_CLASSES]
+    points = [[p[0], p[6], p[7], p[4], p[8]] for p in (radar_log or {}).get("points") or [] if p[6] is not None]
+    shared_tid, same = next(((tid, ids) for tid, ids in (radar_log or {}).get("on_box") or [] if radar_id in ids), (None, []))
+    return {"boxes": boxes, "points": points, "box_tid": box_tid if box_tid is not None else shared_tid,
+            "same_box": [i for i in same if i != radar_id]}
 
 
 class SpeedingDetector(BaseEventDetector):
@@ -4643,7 +5042,430 @@ def yt_topdown_rows(rows):
 #   - 감시 시작(정차)은 영상으로만 합니다. PLC 값을 쓸 수 있으면(plc_cps.use_for_events) 컨테이너가
 #     매달린 YT를 트롤리 위치로 골라(plc_lanes) 그 YT만 이탈 시간·위험구역 사람을 셉니다. CPS가 안내한 차선과 달라도
 #     셉니다(다른 차선에 내리는 것은 괜찮고, 그 자리 YT와 겹치는 것이 위험).
-# 클래스 이름은 topdown 표(TOPDOWN_CLASS_NAMES)입니다. 기본값과 YT별 추적은 hjit_yt.py에 있습니다.
+# 클래스 이름은 topdown 표(TOPDOWN_CLASS_NAMES)입니다.
+YT_DEFAULT_CONFIG = {
+    # 양하 감시 시작: YT 헤드나 빈·반 샤시가 이 시간 동안 서 있으면 감시합니다(빈 샤시가 없어도 됨, 11/28).
+    # 12/03 5초 → 3초(2호기 226 시험 설정, 사용자 결정). 아래 arm_reseen_sec와 함께 씁니다.
+    "arm_stop_sec": 3.0,
+    # 감시를 켜려면 정차를 시작하고 이 시간(초) 뒤에 헤드나 빈·반 샤시를 다시 봐야 합니다(12/03).
+    # YT가 굴러 들어오는 동안 한 대가 유닛 여러 개로 갈리고, 지나간 자리 유닛이 정차 첫 순간에 본 헤드를 기억한 채 감시를
+    # 켜면 헤드압착 오탐이 납니다. 감시 시작 3초만 쓰면 226 재생(이벤트 구간 230개)에서 헤드압착이 0 → 14건(모두 오탐)이었고,
+    # 이 값 2초를 함께 쓰면 0건(사람 진입 343 → 344건)이었습니다. 5초 시절에는 release_sec 3초 때문에 저절로 이렇게 동작했습니다.
+    "arm_reseen_sec": 2.0,
+    # 헤드를 못 보는 YT(샤시만 봄, 또는 헤드가 화면 밖에 선 YT)는 서고 나면 내려오는 짐·스프레더에 샤시가 가려 다시 못 봐 감시를 못 켰다(12/09 4호기 246:
+    # 헤드가 화면 밖, 09:29~11:05 감시 7번 켬·131번 못 켬). 켜면 정차 arm_reseen_sec 뒤 그 자리(container_search_zone)에
+    # 컨테이너·스프레더·차량이 보여도 샤시를 다시 본 것으로 칩니다(헤드를 다시 본 YT는 원래대로 켜짐). 카메라·단말 설정으로 켭니다.
+    "arm_on_cover": False,
+    # 정차한 컨테이너로 위험구역 켜기(12/09 4-2 사용자 "그냥 정차한 컨테이너 있으면 위험구역 활성화"): 컨테이너 상자가
+    # arm_stop_sec 동안 서 있으면(정차 arm_reseen_sec 뒤에도 보임) 그 상자를 샤시로 보는 YT로 감시를 켜고 HDS 구역만 씁니다
+    # (헤드 쪽을 몰라 헤드압착은 안 셈). 감시 중에는 그 상자와 겹침 0.5 이상인 컨테이너만 그 YT로 봐서, 옆으로 지나가는 차·짐이
+    # 감시를 옮기거나 끝내지 못하게 합니다. 이 값을 켜면 다른 감시 중 YT도 같습니다(빈 샤시 겹침 0.5·헤드 겹침 0.3 미만은 무시,
+    # 샤시만 보던 YT에 새 헤드를 붙이지 않음).
+    "container_units": False,
+    # 스프레더가 멈추면 위험구역 켜기(12/09 4-2 사용자: 컨테이너가 다 내려온 뒤에야 켜짐 → 1안). 트롤리가 서서 짐을 내리면 스프레더는
+    # 화면 가운데(주점) 쪽으로 줄며 다가가 픽셀 위치로는 멈춤을 못 봅니다. 그래서 (가운데 - 화면 가운데) ÷ 상자 길이(높이에 따라
+    # 안 변함)가 spreader_stop_ratio 안에 있으면 선 것으로 보고, 움직였다가 선 스프레더만 arm_stop_sec 뒤 감시를 켭니다(늘 같은
+    # 자리에 잡히는 고정물 막기). 구역은 스프레더 상자를 땅 높이로 줄인 자리(서 있는 컨테이너·샤시에서 배운 40ft 길이로 축소,
+    # 20ft는 상자 길이/폭이 3.5 미만)이고 HDS만 씁니다. spreader_max_sec 넘게 켜져 있으면 끕니다(세워 둔 스프레더).
+    "spreader_units": False,
+    "spreader_stop_ratio": 0.1,
+    # 감시를 켠 뒤에는 이만큼 움직여야 끕니다(짐을 내리는 동안 흔들림·상자 떨림으로 0.2~5초마다 꺼지던 것 막기, 12/09 4-2 YT44).
+    "spreader_depart_ratio": 0.35,
+    "spreader_max_sec": 180.0,
+    # 샤시 길이 대비 이 비율보다 많이 움직이면 정지 시간을 처음부터 다시 잽니다.
+    "stop_move_ratio": 0.05,
+    # 감시 중에는 컨테이너가 헤드를 일부 가려 박스가 흔들리므로, 이 비율 넘게 움직여야 출발로 봅니다.
+    "depart_move_ratio": 0.25,
+    "head_classes": ["YT_HEADER"],
+    "empty_chassis_classes": ["YT_CHASSIS_EMPTY", "YT_CHASSIS_HALF"],
+    # 반 샤시(20ft 하나가 실림)는 상자가 비어 있는 절반(20ft 길이)만 감쌉니다. 그래서 샤시 전체 길이(40ft)를
+    # 상자 길이의 2배로 보고 바닥면 길이·여유·움직임 기준을 정하고, 헤드와 묶을 때 실린 20ft만큼 떨어져 있어도 묶습니다.
+    "half_chassis_classes": ["YT_CHASSIS_HALF"],
+    "container_classes": {"CONTAINER_40FT": "40ft", "CONTAINER_20FT": "20ft", "TANK_20FT": "20ft"},
+    # 스프레더와 겹친 컨테이너만 하역 중으로 봅니다.
+    "spreader_classes": ["SPREADER"],
+    # 짐(일반화물) 실은 YT는 VEHICLE 하나로 잡힐 때가 많아, 감시 중 그 자리에 보이면 YT가 있는 것으로 봅니다(keep_alive).
+    "vehicle_classes": ["VEHICLE"],
+    # 사람 진입(5번)이 보는 topdown 클래스
+    "person_classes": ["PERSON"],
+    # 적재영역(빨강) = 샤시 박스를 차선 방향으로 샤시 길이 × 이 비율만큼 넓힌 영역입니다.
+    # 정상 하역도 컨테이너가 샤시보다 2~4% 넘쳐서 0.05면 오알람이 나고, 0.15는 헤드 위험 영상만 알람합니다.
+    "load_margin_ratio": 0.15,
+    # 차선 폭 방향으로 컨테이너 중심이 샤시 중심에서 샤시 폭 × 이 비율 넘게 어긋나면 이탈입니다.
+    "cross_offset_ratio": 0.5,
+    # 하락 예측 지점이 적재영역을 벗어난 상태가 이 시간 이상 이어지면 알람합니다(협의안 5초).
+    "deviation_hold_sec": 3.0,  # 12/08 팀장 지시 5초 → 3초(영상 방식, spreader_proxy hold_sec가 없을 때도 이 값)
+    # 컨테이너 추적 방식에서 헤드압착으로 알람할 이탈 방향(12/07): head(헤드 쪽 끝 넘침), end(헤드를 못 봐 어느 끝인지 모름),
+    # tail(헤드 반대쪽 끝), cross(옆으로 비켜 내림). 기본은 지금처럼 넷 다. 낙하 위치·스프레더 방식은 헤드가 F에 들 때만 세므로
+    # 그와 맞추려면 카메라 설정에 ["head", "end"]를 적습니다(3호기 236: 뒤쪽 끝 넘침 76~84px로 헤드압착 오탐).
+    "crush_directions": ["head", "end", "tail", "cross"],
+    # 검출이 이 시간 이하로 끊기면 상태를 유지합니다.
+    "lost_grace_sec": 1.0,
+    # YT가 이 시간 동안 보이지 않으면 감시를 끝냅니다. 감시 전에는 헤드나 샤시, 감시 중에는 그 자리의 헤드·빈 샤시·컨테이너·스프레더·
+    # 차량 중 하나라도 보이면 YT가 있는 것으로 봅니다(하역 중 헤드·샤시가 짐에 가려지는 건 괜찮음, _YTUnit.keep_alive).
+    "release_sec": 3.0,
+    # 선적 건너뛰기(12/08 체크리스트 2번, 사용자: 컨테이너가 샤시에 있고 빈 스프레더가 잡힌 이벤트):
+    #  loaded_pass_sec: 운반 창이 아닌 창(PLC 적하 창·스프레더 방식)에서 그 YT 위에 이 초 안에 컨테이너가 잡혔고(가운데가 YT 구역 안,
+    #   스프레더와 안 겹침) 스프레더가 내려앉을 자리 F의 가운데가 그 컨테이너 상자 안이면 짐을 집는 것으로 보고 헤드압착을 안 셈. F 가운데가
+    #   헤드 쪽이면(스프레더가 비켜 헤드로 내려옴) 그대로 판정(12/08 사용자: 선적에서 스프레더가 YT로 올 때 헤드압착이 필요). 0이면 끔.
+    #   2-2 226 12/08 적하 창 알람 9건 중 7건이 짐 위로 내려오는 모양(05:16:19 F는 컨테이너 두 개 위, 헤드 겹침 0.21).
+    #  hds_on_loading: PLC 적하 창(빈 스프레더가 YT 짐을 집으러 내려옴)에도 HDS 구역을 켤지. 기본 끔(12/08 사용자: 선적은 짐을 집어
+    #   올려 떠날 때 일정 높이까지 HDS = 잠김 + hds_lock_h). 226 12/07~08 HDS 193건 중 122건이 선적 접근.
+    #  pickup_lock_h: PLC로 차선(plc_lanes 트롤리 범위 ± pickup_lane_margin_mm) 안 이 높이 이상(샤시 높이)에서 잠그면 YT에서 짐을 집어
+    #   올리는 선적으로 보고, 트롤리가 잠근 자리에서 pickup_move_mm 넘게 움직이거나 짐이 가장 높이 올라간 곳에서 pickup_descend_mm 넘게
+    #   다시 내려올 때까지 운반 창을 안 엶(짐이 헤드에서 멀어지는 중). 0이면 끔. 12/08 03:20·04:41 운반 창 알람 2건은 H 2837·2873 차선
+    #   잠김 뒤 그 자리에서 들어 올리는 중. 12/01 15:17 실제 압착 시험은 차선 A(T 3184)에서 집어 T 6269까지 갔다 돌아와 내린 것이라
+    #   트롤리가 움직인 뒤로는 보통 운반으로 봐 그대로 잡음.
+    "loaded_pass_sec": 10.0,
+    "hds_on_loading": False,
+    "pickup_lock_h": 2650,
+    "pickup_lane_margin_mm": 150,
+    "pickup_move_mm": 300,
+    "pickup_descend_mm": 100,
+    # 낙하 위치·스프레더 방식에서 헤드가 지금 안 보일 때 마지막으로 본 헤드 상자를 쓰는 조건(12/08, _YTUnit.check_drop):
+    # 본 지 head_memory_sec 안이고 그 상자가 F에 head_memory_min_ioa 넘게 들 때(가장자리에 걸친 정도로는 안 셈).
+    # 헤드가 보이면 지금 상자만 씁니다. 전에는 기억한 헤드·이번 정차의 가장 큰 헤드를 min_ioa(0.2)로 써서 F 가장자리에 걸린
+    # 오탐이 났습니다(2-2 226 12/08 05:16 기억한 헤드 겹침 0.21~0.25). 12/01 15:17 실제 압착은 기억한 헤드(본 지 3~5초) 겹침 0.65.
+    # 스프레더·컨테이너가 헤드를 덮었는지로 가르는 방식은 버림: 226은 매달린 짐을 못 잡고 높이 뜬 스프레더는 화면에서
+    # 바닥 자리와 다른 곳에 보여, 15:17 실제 압착에서 덮은 비율이 0이었음.
+    "head_memory_sec": 10.0,
+    "head_memory_min_ioa": 0.5,
+    # 영상 크레인 상태(VisionCraneState, 12/09 사용자 설계): PLC를 못 쓰고 이 값이 true이며 vision_map(녹화로 배운 카메라별
+    # 차선·착지 지도)이 있으면, 스프레더 상태로 HDS 위험구역·헤드압착을 판정합니다. 스프레더를 vision_lost_sec 넘게 못 보면
+    # 상태 UNKNOWN(구역·헤드압착 없음). vision_min_ioa: 헤드가 예상 착지 자리에 이만큼 들어가면 헤드압착 시간을 셈(12/09 재생:
+    # 216은 정상 하역에서도 차선 아래 헤드가 착지 상자 끝과 원근으로 약 0.4 겹쳐 0.3이면 오알람). vision_min_shift: 착지 자리가
+    # 그 차선에 선 샤시·컨테이너보다 헤드 쪽으로 착지 길이 × 이 비율 넘게 나가야 셈. vision_head_score: 이 점수 미만 헤드는 안 씀.
+    "yt_vision_state": False,
+    "vision_map": None,
+    "vision_lost_sec": 1.5,
+    # 12/10 22시 사용자 "0.5로 바꾸고": 12/09 현장 시험 헤드압착 3장면(216 14:27·226 14:13·14:23)을 13클래스 검출로 다시 돌리면 0.6은
+    # 226 14:23 하나만, 0.5는 셋 다 잡음(12/09 4.5시간 재생에서 0.5로 늘어난 다른 알람 0).
+    # 12/11 사용자 "둘 다 푼 걸로" → 0.4(짐이 높을 때는 예상 착지 자리가 헤드와 0.3~0.48만 겹쳐 셈이 늦음, vision_hit_carry_high와 함께:
+    # 12/09 시험 216 14:27 4.0초·226 14:13 1.2초·14:23 1.8초 빨라짐, 탑 4대 이벤트 클립 100개 새 알람 0)
+    "vision_min_ioa": 0.4,
+    # 짐 든 스프레더가 차선 위 s 1.3보다 높게 떠 있어도(CARRY_HIGH) 헤드압착 시간을 셈(12/11 사용자). 거짓이면 예전처럼 1.3 아래부터
+    "vision_hit_carry_high": True,
+    # 고정물(vision_map.fixed)을 거의 품은 스프레더 상자에서 고정물 쪽을 잘라 낸 뒤 남은 폭이 이보다 좁으면 스프레더로 안 봄(px, 1280 화면).
+    # 12/10 236: 크레인 구조물만 잡힌 상자를 자르면 55~63px 띠가 남아 "높이 뜬 스프레더"로 보고 위험구역을 켰음. 구조물에 걸친 진짜 스프레더는 122px 남음
+    "vision_fixed_min_width": 80,
+    # 위 띠를 버리는 것은 원래 상자가 고정물 높이의 이 비율 넘게 길 때만(화면 높이를 채운 구조물 모양). 짧은 상자는 구조물에 걸친 진짜 스프레더
+    "vision_fixed_full_ratio": 0.85,
+    "vision_head_score": 0.5,
+    "vision_min_shift": 0.1,
+    # 짐 아래 헤드(head_under_load)는 헤드가 같은 자리(IoU 0.5)에 이 초 넘게 있었을 때만 셈(12/12 사용자 "둘 다 고침"): 떠 있는 짐 아래로
+    # 지나가는 YT 헤드가 0.3초 만에 울렸음(3-2 14:22~14:29, 1-2 09:30·09:57). 시험 장면은 헤드가 20초 넘게 서 있어 안 늦어짐(12/12 검토 E4a). 0이면 끔
+    "vision_head_stand_sec": 0.5,
+    # 헤드압착 셈 이어 세기(초, 12/11 사용자): 셈 조건이 이 시간 이하로 끊겼다 다시 맞으면 처음부터 다시 세지 않고 이어 셈. 0이면 끔.
+    "vision_hit_gap_sec": 0.0,
+    # 헤드를 못 본 YT(12/10 사용자, 3호기 236은 12/09 착지 42번 모두 헤드 못 봄): vision_nohead_chassis를 켜면 그 차선에 선 온 샤시
+    # (길이가 40ft 착지 상자 × vision_nohead_full_ratio 이상)의 헤드 쪽 끝(lane_dir: -1 화면 위·왼쪽, 1 아래·오른쪽)보다 F가
+    # vision_min_shift × L0 넘게 나가면 셈. 반 길이 물체(20ft·반 샤시)를 기준으로 쓰면 정상 작업에서 약 210px 넘쳐 보여 뺌
+    # (12/09 재생: 216 41사이클 중 14:27:35 위험 장면 하나만, 236 42사이클 0). 헤드 방향이 작업마다 바뀌는 카메라(226·246)는 끔.
+    "vision_nohead_chassis": False,
+    "vision_nohead_full_ratio": 0.8,
+    # 차선 가로 고정(vision_map.lanes[i].f_cross가 있는 차선만, 12/13 사용자 "F가 차선 가로로 바뀌면 이상"): 높이 든 스프레더는 원근으로
+    # 지도 descent.bx보다 더 가로로 밀려 보여(236 20ft 정상 착지로 다시 맞춘 bx 698 대 지도 168) s 1.15 넘으면 차선이 안 잡힘. 차선 잡기
+    # 가로 허용을 bx가 미는 쪽으로만 (s − 1) × L0 × 이 값만큼 넓힘. F 가로 자리는 f_cross 그대로라 넓혀도 F는 차선 밖으로 안 감
+    "vision_cross_tol_per_s": 2.5,
+    # YT 통과(12/10 사용자, YTDischargeMonitor._pass_chassis): 헤드압착 창이 열려 F가 있을 때 그 아래를 지나가는 YT(헤드·빈·반 샤시)가
+    # pass_chassis_hold_sec 넘게 보이면 헤드압착. 지나감 = 앞뒤 끝이 같은 쪽으로 1초에 F 길이 × pass_chassis_min_speed 넘게 움직임.
+    # 착지 자리 아래 섰던 것(짐 받는 YT·짐 받고 떠나는 YT)은 뺍니다. hold 0이면 끔.
+    "pass_chassis_hold_sec": 2.0,
+    "pass_chassis_min_ioa": 0.3,
+    "pass_chassis_min_speed": 0.05,
+    # 영상 방식 YT 통과는 스프레더가 실제로 내려오는 중(최근 4초 중 가장 높던 s보다 이만큼 넘게 낮음)일 때만 셈(12/12 사용자 "둘 다 고침":
+    # 3-2 14:22~14:24 스프레더가 s 1.22 안팎에 떠 있는 동안 지나가는 YT마다 울림, 떠 있을 때 s는 ±0.03 흔들림). 0이면 예전처럼(HIGH만 뺌)
+    "pass_chassis_desc_drop": 0.08,
+    # 영상 크레인 상태의 HDS 위험구역 폭(사람 진입 설정): 작업 차선(YT가 선 차선) 전체 + 좌우로 이 차선 수만큼(12/09 사용자: 작업 차선과
+    # 좌우 차선 절반씩). 차선 폭은 vision_map 차선의 lane_px(녹화에서 옆 차선 YT 간격으로 잼, 착지 높이 px). lane_px가 없으면
+    # danger_zone_width_ratio(40ft 길이 비율)를 씁니다. 바닥 흰 점선은 차선이 아니라 약 2.5m 눈금입니다(12/05).
+    "hds_side_lanes": 0.5,
+    # 격자 구역(12/09 사용자 설계·판독, YTGridZones): 카메라별 바닥 흰 점선 10칸을 grid_col_split개씩 나눈 열 × 화면 20행.
+    # vision_map과 같이 있어야 씀. vision_grid에는 실제 흰 점선 11줄만 적음(나눈 선은 코드가 칸 가운데에 그음).
+    # {"ref_w", "ref_h", "rows", "flip", "offset_px", "bounds": [{"x", "slope"} × 11]}(x = x + slope × (y − ref_h/2), 왼쪽부터)
+    "vision_grid": None,
+    "grid_col_split": 2,         # 흰 점선 칸 하나를 몇 열로 나눌지(12/10 사용자 "20×20": 2 → 20열 반 칸, 1이면 예전 10열)
+    # 옆 위험구역: 작업 칸 열 ± 이 열·행 ± 이 행. 12/10 18시 사용자 "위험구역이랑 착지 지역을 따로 가져가지 말자" → 0(HDS 구역 = 작업 칸,
+    # 화면도 한 구역). 그 전에는 1열(반 칸)·2행
+    "grid_side_cols": 0,
+    # 영상 방식 HDS 작업 칸 열 = 실제 작업 차선(점선 한 칸 = 2열, _ground_lane: 높이로 밀리지 않는 쪽 착지 상자 끝이 든 차선) ± 이 열
+    # (12/10 21:42 사용자, 236 관제 사진 "작업 차선의 좌우로 1칸씩으로 하면 될텐데 우측으로만 2칸을 만들더라고"). 전에는 착지 컨테이너
+    # 상자가 걸친 열이라 비스듬히 보는 카메라에서 높은 쪽(236 오른쪽)으로 2열 밀렸음. None이면 예전(착지 상자 열). PLC 방식(226)은 그대로
+    "grid_work_lane_pad_cols": 1,
+    # YT 먼저 보기(12/13 사용자 화이트보드, 시험용): 차선의 YT가 실은 것으로 작업을 가름. 실은 컨테이너면 선적이라 헤드압착·HDS 끔,
+    # 빈 샤시 + 컨테이너 집은 스프레더가 내려오면 양하작업(YT가 앞으로 나갈 때까지 헤드압착·HDS 켬). 거짓이면 지금 단계 규칙 그대로
+    "grid_op_from_yt": False,
+    # 하차 구역 헤드 기억(head_mem)을 같은 차선에 다른 자리 헤드가 보이면 지움(12/13 사용자: 옛 자리 기억으로 오탐). 거짓이면 그대로
+    "grid_head_mem_refresh": False,
+    # 차선별 차량진입(12/13 사용자, grid_op_from_yt와 같이 켬): YT가 차선 한쪽 화면 끝으로 전진해 들어오면 켜고(방향은 그 차량진입마다 정함)
+    # 헤드와 뒷부분(샤시·YT 위 컨테이너)이 둘 다 반대쪽 출구 끝으로 나가거나 들어온 끝으로 후진해 나가야 끔. 양하작업은 차량진입 동안 YT가 entry_stop_sec 서 있고 빈 샤시에 컨테이너 든 스프레더가
+    # 올 때만 켜고, 차량진입이 꺼지거나 착지 뒤 빈 스프레더가 올라가면 해제. 작업 구분이 선적이면 헤드압착 끄고 HDS는 컨테이너 들고 올라갈
+    # 때만. 헤드가 출구로 나가고 샤시만 남으면 그 차선만 샤시 출구 쪽 끝을 헤드 자리로(head_unseen_chassis). 거짓이면 grid_op_from_yt 그대로
+    "grid_entry_state": False,
+    "entry_max_sec": 600.0,   # 차량진입 최대 유지
+    "entry_lost_sec": 30.0,   # 출구로 나간 흔적 없이 차선에 아무것도 안 보인 지 이만큼이면 끔(앱 시작 뒤 이 안에 선 YT는 입구 없이 켬)
+    # 양하작업을 켜려면 YT(헤드·샤시·컨테이너 가운데)가 이만큼 entry_stop_px(1280×720 기준) 안에서만 움직여야 함(지나가기만 하는 YT 거름,
+    # 위치 맞추는 작은 앞뒤 허용). 0이면 안 봄. 12/13 감독 세션 "일단 1초", 재생 0·1·2초 견준 뒤 정함
+    "entry_stop_sec": 1.0,
+    "entry_stop_px": 30.0,
+    # 내려놓음(12/13 사용자 "GrabSpreader → Spreader로 바뀐 뒤 작업 종료가 느림"): 작업 차선에서 들기 상자를 본 뒤 착지했고 그 뒤 빈 스프레더가
+    # 이만큼 이어지면 그 작업을 끝냄: 양하작업 해제, 작업구역·하차 구역·헤드압착을 스프레더가 그 차선을 떠나거나 들기 상자가 다시 보일 때까지
+    # 끔(차량진입은 그대로). 0이면 안 봄(빈 스프레더가 올라갈 때 AFTER_DISCHARGE로만 해제)
+    "flow_end_empty_sec": 1.0,
+    # 영상 방식(PLC 아님): 양하작업 중 착지 뒤 빈 스프레더가 flow_end_empty_sec 이어지면 차선을 못 골라도 양하작업 해제(12/15, 1호기 탑 216은
+    # 빈 스프레더가 올라가며 화면 끝에 걸려 차선을 못 골라 CARRY_HIGH로 가 위 두 해제를 못 타고 구역이 남음). 거짓이면 예전대로
+    "vision_release_on_empty": True,
+    # (vision_release_on_empty) 착지 뒤 스프레더가 안 보이는(UNKNOWN, vision_lost_sec 지난 뒤) 채 이만큼 이어져도 해제. 0이면 안 봄.
+    # 기본 0(끔): 12/15 재생에서 한 번도 안 돌아 검증 안 됨. 카메라별로 켤 때 예: 3.0
+    "vision_release_gone_sec": 0.0,
+    # 영상 방식: 차량진입이 없는 차선 위 빈 스프레더(HIGH·EMPTY_HOVER·EMPTY_DOWN, 양하작업 없음)는 단계 규칙으로 구역을 켜지 않음(12/15 사용자 A안, 4호기 탑 15:33:08·16:58:34)
+    "vision_empty_no_entry_off": True,
+    # 운전자 하차 칸을 양옆에서 이만큼 열씩 덜어냄(12/10 사용자 "주황색 구역 폭을 2칸 줄여줘" → 1, 헤드 자체 열보다 좁아지지는 않음)
+    "grid_driver_trim_cols": 1,
+    # 운전자 하차 칸 크기 [열, 행](12/10 20시 사용자 "운전자 위험구역은 5*5로"): 헤드 가운데가 있는 칸을 가운데로 한 고정 크기 칸.
+    # 격자 끝에 걸리면 격자 안으로 밀어 크기를 지킴. 비우면(None·[]) 예전처럼 헤드를 driver_zone_ratio·len_ratio로 키운 칸(위 trim 적용)
+    "grid_driver_cells": [5, 5],
+    # 헤드가 화면 밖에 있는 정차 YT(헤드 못 봄, 샤시 끝이 화면 위·아래 끝에서 헤드 길이 안): 그 화면 끝에 [열, 행] 칸(12/10 사용자 "폭 5 길이 3").
+    # 다른 하차 칸처럼 HDS 위험구역이 켜진 동안, 샤시가 작업 칸에 걸린 YT만(12/10 21시 사용자). 비우면 끔
+    "grid_driver_edge_cells": [5, 3],
+    # 영상 방식에서 지금 보이는 헤드가 없을 때 하차 칸 기준(12/10 사용자): 샤시가 작업 칸에 걸린 감시 중 YT가 마지막으로 검출한 헤드를
+    # 3분 기억 헤드(head_seen)보다 먼저 씀. 그 헤드를 실제로 본 지 이 초 안일 때만(유닛은 그 자리에 스프레더·짐만 보여도 남아, YT가
+    # 떠난 빈 자리에 구역이 남지 않게). 0이면 끔(예전처럼 3분 기억 헤드)
+    "driver_unit_head_sec": 60.0,
+    # PLC 방식(2-2 226) 하차 칸 헤드도 그 헤드를 실제로 본 지 이 초 안인 유닛만(12/12 사용자 "승인"): 들어올 때 화면 위에서 잠깐 잡힌 헤드를
+    # 유닛이 32~308초 기억해 위쪽에 하차 구역이 생겨 오탐 6건(10:19~15:33). 10초면 그 6건이 빠지고 실제 헤드 옆 2건은 남음,
+    # 대신 위험구역 켬 동안 14%는 하차 구역이 꺼짐(후보 유닛 모두 헤드를 본 지 10초 넘음). 0이면 끔(예전처럼 기억한 헤드 모두)
+    "plc_driver_head_sec": 10.0,
+    # 격자 구역(작업+옆 위험구역·운전자 하차·차 진행 차로)은 사람 상자 전체가 들어와야 안으로 봄(12/10 사용자 "사람 객체가
+    # 다 들어왔을 때", 이어서 "전부 완전 진입"). False면 예전처럼 조금만 겹쳐도 안. 격자가 아닌 구역(PLC·스프레더 방식)은 늘 조금만 겹쳐도 안.
+    "grid_person_full_inside": True,
+    "grid_side_rows": 0,         # 옆 위험구역: 작업 칸 행 ± 이 행(위 grid_side_cols와 같이 12/10 0)
+    "lane_dir": 0,               # 작업 차선 진행 방향 기본값(+1 화면 아래, -1 위, 0 모름). 작업 칸을 달린 YT 2대 넘게 같은 쪽이면 그 값
+    "head_len_px": 75.0,         # 헤드 길이(ref 화면 px): 하차 구역 헤드 자리 판단
+    "grid_drift_check_sec": 60.0,  # 카메라 밀림 확인 주기(흰 점선 열 맞추기). 0이면 안 함
+    "grid_drift_min_px": 6.0,    # 이만큼 넘게 3번 이어 밀리면 격자·학습 지도를 같이 옮김
+    "grid_drift_max_px": 40.0,   # 이보다 크면 옮기지 않고 경고만(다시 배워야 함)
+    # 스프레더가 잠겨 있는 동안(PLC를 쓸 때만)에는 감시 중인 YT가 안 보여도 감시를 끝내지 않고 마지막으로 본 헤드·샤시 자리로
+    # 판정합니다(12/01). 226은 잠근 짐이 YT 옆에 매달리면 헤드·샤시 점수가 0.05 밑으로 떨어져 80초 동안 안 잡혔고, 그동안 헤드가
+    # 낙하 자리에 55% 들어가 있었는데 감시가 3초 만에 끝나 알람이 없었습니다(12/01 15:17). 풀리면 release_sec 규칙으로 돌아갑니다.
+    # shortcut: 가려진 사이 YT가 떠나면 풀릴 때까지 빈 자리를 헤드로 봄, 그런 오알람이 나오면 측면 카메라·재학습으로 YT 있음을 확인
+    "keep_while_locked": True,
+    # 하역 중 컨테이너를 찾는 범위 = YT 박스를 샤시 폭 × 이 비율만큼 사방으로 넓힌 영역입니다.
+    # 사람 진입(5번)의 위험구역(노랑)과는 관계없습니다(그 가로는 danger_zone_width_ratio).
+    "danger_margin_ratio": 0.5,
+    # 위험구역(노랑) 안에 사람이 이 시간 이상 있으면 알람합니다(사람마다 따로, 구역을 나가면 다시 0초). 0이면 바로 알람합니다.
+    # 사람 진입(yt_zone_person) 설정에 적습니다.
+    "person_hold_sec": 1.0,  # 12/08 팀장 지시 3초 → 1초(작업 차선·양하 위험구역·운전자 하차 구역 같은 값)
+    # 사람이 구역 안으로 안 잡힌 프레임(검출이 끊기거나 박스가 경계 밖으로 잠깐 흔들림)이 연속 이 수 이하면
+    # 머문 시간을 이어 셉니다. 이보다 길면 구역을 나간 것으로 보고 다시 0초부터입니다. 사람 진입(yt_zone_person) 설정에 적습니다.
+    "person_miss_frames": 3,
+    # 이 시간(초) 넘게 10초 중앙값 상자가 static_person_px 안에 머문 "사람"은 물체로 보고 사람 진입에서 뺍니다(_StaticSpots). 0이면 안 뺌.
+    # 226 topdown이 바닥에 쌓인 콘 더미를 PERSON 0.29~0.76으로 봐서 11/29 HDS 48건 중 7건이 오알람이었습니다. 그날 재생에서 서 있던
+    # 작업자는 1.5px 안에 가장 오래 120초(재생 구간 끝까지라 더 길 수 있음), 콘 더미는 몇 시간 그대로였습니다. 처음에는 기본을 껐고,
+    # 12/03부터 기본 180초(2호기 226 시험 설정). 0이면 안 뺍니다. px는 topdown 추론 화면 기준입니다. 사람 진입(yt_zone_person) 설정에 적습니다.
+    "static_person_sec": 180,
+    "static_person_px": 1.5,
+    # 위험구역(노랑) 가로 = 빈 샤시 높이(차선 방향 길이) × 이 값, 샤시 가운데 기준입니다. 높이는 빈 샤시 그대로입니다.
+    # 예: 1.5면 가로가 샤시 높이의 1.5배. 사람 진입(yt_zone_person) 설정에 적습니다. 12/03 기본 1.0 → 0.42(2호기 226 시험 설정).
+    "danger_zone_width_ratio": 1.3,
+    # 스프레더 방식(spreader_proxy) 카메라는 위험구역을 착지 지점(F) 기준으로(12/09 사용자: 20ft는 샤시 가운데가 아니라 착지 지점,
+    # 2호기 PLC 방식과 같은 모양): 차선 방향은 F 길이 + 양 끝 F 길이 × hds_landing_margin_l(2호기 hds_margin_l 0.15), 가로 폭은 그대로.
+    "hds_at_landing": True,
+    "hds_landing_margin_l": 0.15,  # 12/08 사용자 "1호기처럼": 작업 차선 + 좌우 2차선(샤시 길이 × 1.3 / 2 = 가운데에서 ±2.5차선, 차선 약 112px)
+    # 운전자 하차 구역(주황, 11/30 요청): 위 위험구역이 켜진 동안 감시 중인 YT 헤드 상자를 x축 양쪽으로 헤드 폭 × 이 값씩
+    # 키운 구역을 하나 더 두고, 사람이 있으면 같은 사람 진입 이벤트(reason driver_alighting_zone)로 알람합니다
+    # (머무름·제자리 빼기 기준도 같음). 0이면 끔. 현장 보정 전 처음 값이고, 사람 진입(yt_zone_person) 설정에 적습니다.
+    "driver_zone_ratio": 1.0,
+    "driver_zone_len_ratio": 1.5,   # 하차 구역을 헤드 앞뒤로 헤드 길이의 이만큼씩 더 넓힘(0 = 예전처럼 헤드 옆만)
+    # 작업 차선 ROI(초록, 카메라 roi_poly_norm)가 있으면 그 안에 중심이 있는 YT만 감시합니다. 없으면 화면 전체입니다.
+    "use_roi": True,
+    # 헤드만 보이고 샤시가 안 보인 YT는 헤드 뒤(헤드가 움직여 온 쪽)에 가상 샤시를 두고 감시합니다(11/28).
+    # 헤드+샤시 짝을 볼 때마다 차선 방향·샤시 길이(반 샤시는 상자 2배)·폭·헤드와의 간격을 그 짝으로 바꾸고, 아래는 짝을 보기
+    # 전 처음 값입니다. axis "auto"는 헤드가 움직인 방향(그것도 모르면 헤드 상자의 짧은 변)을 차선 방향으로 보고,
+    # length_px·width_px가 None이면 헤드 상자로 어림합니다(폭 = 헤드 폭, 길이 = 헤드 길이 × 4.5).
+    # head_side는 헤드가 처음부터 서 있어 움직인 방향을 모를 때 헤드 쪽입니다: -1 = 작은 좌표(세로 차선이면 위), 1 = 큰 좌표.
+    # 2호기 226(세로 화면, 아래에서 위로 달림)이 -1입니다. 다른 카메라는 yt_head_crush에 적습니다.
+    "virtual_chassis": {"axis": "auto", "length_px": None, "width_px": None, "gap_px": 0, "head_side": -1},
+    # PLC로 컨테이너가 매달린 YT 고르기(plc_cps.use_for_events가 켜져 있고 값이 최신일 때만, 아니면 영상만).
+    # 차선마다 트롤리 위치 범위(mm, [시작, 끝))와 화면에서 그 차선이 차지하는 띠(차선을 가로지르는 방향 0~1, [시작, 끝)).
+    # 스프레더가 잠겨 있으면 트롤리가 있는 차선의 띠 안에 샤시 가운데가 있는 YT만 "컨테이너가 위에 매달린 YT"로 봅니다
+    # (트롤리가 어느 차선에도 없으면 그런 YT 없음). 헤드압착은 그 YT만 이탈 시간을 세고 규격은 스프레더 길이로,
+    # 위험구역 사람 진입은 그 YT 구역만 켭니다. CPS 차선은 판정에 쓰지 않고 로그(보정 확인용)에만 남깁니다.
+    # 더미 값입니다(4차선, 트롤리 4m 간격, 화면 4등분). 크레인·카메라마다 실제 트롤리 위치와 화면을 보고 보정해야 합니다.
+    # shortcut: 차선을 화면의 곧은 띠로 봅니다. 원근 때문에 띠로 안 맞으면 차선마다 다각형으로 바꿉니다.
+    "plc_lanes": [
+        {"lane": 1, "trolley_mm": [0, 4000], "screen": [0.0, 0.25]},
+        {"lane": 2, "trolley_mm": [4000, 8000], "screen": [0.25, 0.5]},
+        {"lane": 3, "trolley_mm": [8000, 12000], "screen": [0.5, 0.75]},
+        {"lane": 4, "trolley_mm": [12000, 16000], "screen": [0.75, 1.0]},
+    ],
+    # 스프레더 방식(12/01, 3호기 236, 기본 None = 끔): PLC 없이 영상만으로 판정할 때, 매달린 컨테이너가 안 잡히는 카메라용입니다
+    # (236은 내려오는 19초 동안 SPREADER만 잡히고 CONTAINER는 착지한 뒤에야 잡힘). 스프레더 상자를 offset_px만큼 옮긴 것을
+    # 짐이 내려앉을 바닥면 F로 보고, PLC 낙하 위치 방식과 같은 기준(check_drop: 헤드가 F에 min_ioa 넘게 듦 / 헤드를 못 봤으면
+    # F가 샤시 끝 밖으로 나감)으로 deviation_hold_sec 동안 이어지면 헤드압착입니다. 사람 진입 위험구역도 F가 그 YT 자리에
+    # 닿아 있는 동안만 켭니다(없으면 YT가 서 있는 내내 켜져 짐 없는 YT 옆 사람·착지 뒤 콘 작업자에 울림, 12/01 3건 중 2건).
+    # 카메라 설정 yt_head_crush에 적습니다: {"offset_px": [dx, dy], "ref_w": 414, "ref_h": 736, "min_ioa": 0.3}
+    #   offset_px: 스프레더 상자 → 착지한 컨테이너 자리(ref_w × ref_h 화면 기준 px). 스프레더가 높이 있어 카메라 쪽으로 밀려 보이는 만큼입니다.
+    # shortcut: 오프셋이 고정값이라 착지 직전 높이에서만 맞음(더 높이 있으면 F가 옆으로 밀려 판정이 늦어짐), 높이를 알게 되면 높이별로
+    # 높이 보정(12/02): spreader_proxy에 "height"를 적으면 고정 offset_px 대신 스프레더 상자 길이로 높이 배율을 구해 F를 잡습니다.
+    #   {"len_px": {"20": 117, "40": 230}, "width_px": 64, "nadir": [347, 362], "max_scale": 1.25, "hold_sec": 1.0}
+    #   len_px·width_px: 착지 높이에서 보이는 길이·폭(ref 화면 px, 샤시 위 컨테이너 상자 크기로 잼). nadir: 카메라 바로 아래 점.
+    #   배율 s = 상자 길이 / len_px(길이/폭 < aspect_20(2.6)이면 20ft, 아니면 40ft·트윈). F = nadir 기준으로 상자를 1/s로 줄인 것.
+    #   s > max_scale(아직 높이 있음)인 상자는 안 씁니다. hold_sec: 이 방식의 유지 시간(없으면 deviation_hold_sec).
+    #   재생(12/02): 236 밤 오알람 5건 → 0/37, 가상 위험 25/26. 226(nadir [-62, 480], len 135·257) 가상 위험 68/72, 착지 약 6초 전.
+    "spreader_proxy": None,
+}
+
+
+def yt_height_footprint(box, hcfg, proxy, frame_size):
+    """스프레더 상자 → (높이 배율 s, 낙하 자리 F) 또는 None(spreader_proxy.height). s 1이면 착지 높이, 클수록 높이 있음.
+    위아래 끝에 잘린 상자는 길이를 못 재서 None. 좌우 끝에 잘린 상자는 길이로 s를 구하고(40ft로 봄: s가 작게 나와 알람 쪽으로 안전)
+    안 잘린 변에서 s × width_px로 폭을 다시 잡습니다. shortcut: 세로 차선(길이 = 화면 세로)만 봅니다. 가로 차선 카메라는 축을 바꿔야 함."""
+    kx, ky = frame_size[0] / proxy["ref_w"], frame_size[1] / proxy["ref_h"]
+    x1, y1, x2, y2 = box[0] / kx, box[1] / ky, box[2] / kx, box[3] / ky
+    edge = float(hcfg.get("edge_px", 8))
+    if y1 <= edge or y2 >= proxy["ref_h"] - edge:
+        return None
+    w, h = x2 - x1, y2 - y1
+    left, right = x1 <= edge, x2 >= proxy["ref_w"] - edge
+    if (left and right) or w < 1 or h < 1:
+        return None
+    if left or right:
+        s = max(1.0, h / float(hcfg["len_px"]["40"]))
+        width = s * float(hcfg["width_px"])
+        x1, x2 = (x2 - width, x2) if left else (x1, x1 + width)
+    else:
+        s = max(1.0, h / float(hcfg["len_px"]["20" if h / w < float(hcfg.get("aspect_20", 2.6)) else "40"]))
+    cx, cy = (float(v) for v in hcfg["nadir"])
+    return s, [(cx + (x1 - cx) / s) * kx, (cy + (y1 - cy) / s) * ky, (cx + (x2 - cx) / s) * kx, (cy + (y2 - cy) / s) * ky]
+
+
+def _yt_box_area(box):
+    return max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1])
+
+
+def _yt_intersection(a, b):
+    return _yt_box_area([max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])])
+
+
+def _yt_center(box):
+    return ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
+
+
+def _yt_expand(box, dx, dy):
+    return [box[0] - dx, box[1] - dy, box[2] + dx, box[3] + dy]
+
+
+def _yt_union(*boxes):
+    return [min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes)]
+
+
+def _yt_point_in_box(point, box):
+    return box[0] <= point[0] <= box[2] and box[1] <= point[1] <= box[3]
+
+
+def _yt_boxes_touch(a, b):
+    """두 박스가 겹치거나 경계가 닿으면 True."""
+    return a[0] <= b[2] and b[0] <= a[2] and a[1] <= b[3] and b[1] <= a[3]
+
+
+def yt_danger_zone(chassis_box, axis, width_ratio, chassis_length=None, landing_box=None, landing_margin_l=0.15):
+    """빈 샤시 박스로 만든 위험구역(노랑) [x1, y1, x2, y2].
+
+    높이(차선 방향)는 샤시 박스 그대로이고, 가로(차선을 가로지르는 방향)는 샤시 길이 × width_ratio를
+    샤시 가운데에 둡니다. axis는 차선 방향("y" 세로 차선, "x" 가로 차선)입니다.
+    chassis_length: 샤시 전체 길이(YTUnit.length, 반 샤시는 상자 2배). 주면 폭을 이 길이로 잡습니다(12/09: 20ft 하나 실린
+      트윈 샤시가 반 샤시로 잡히면 상자가 빈 절반만이라 폭이 절반이 되던 것). 없으면 상자 길이(예전과 같음).
+    landing_box: 스프레더가 내려앉을 자리 F(spreader_proxy). 주면 2호기 PLC 방식처럼 착지 지점 기준으로 잡습니다(12/09 사용자:
+      20ft는 샤시 가운데가 아니라 착지 지점): 차선 방향은 F 길이 + 양 끝 F 길이 × landing_margin_l, 가로는 F 가운데에 같은 폭."""
+    x1, y1, x2, y2 = chassis_box
+    along = 1 if axis == "y" else 0
+    length = float(chassis_length) if chassis_length else (y2 - y1 if along else x2 - x1)
+    half = length * width_ratio / 2.0
+    if landing_box is not None:
+        fx1, fy1, fx2, fy2 = [float(v) for v in landing_box[:4]]
+        if along:
+            grow = (fy2 - fy1) * landing_margin_l
+            center = (fx1 + fx2) / 2.0
+            return [center - half, fy1 - grow, center + half, fy2 + grow]
+        grow = (fx2 - fx1) * landing_margin_l
+        center = (fy1 + fy2) / 2.0
+        return [fx1 - grow, center - half, fx2 + grow, center + half]
+    if along:
+        center = (x1 + x2) / 2.0
+        return [center - half, y1, center + half, y2]
+    center = (y1 + y2) / 2.0
+    return [x1, center - half, x2, center + half]
+
+
+def yt_vision_zone_ratio(cfg, lane_px, length):
+    """영상 크레인 상태 위험구역 폭을 yt_danger_zone의 width_ratio(길이 대비)로: 차선 폭 lane_px가 있으면
+    작업 차선 + 좌우 hds_side_lanes 차선 = lane_px × (1 + 2 × hds_side_lanes), 없으면 danger_zone_width_ratio."""
+    if lane_px and length:
+        return float(lane_px) * (1.0 + 2.0 * float(cfg.get("hds_side_lanes", 0.5))) / float(length)
+    return float(cfg["danger_zone_width_ratio"])
+
+
+def yt_lane_polygon(box, lane_dir):
+    """상자 [x1, y1, x2, y2]를 차선 방향(lane_dir, YTDischargeMonitor가 YT 진행으로 잡은 단위 벡터)으로 기울인 평행사변형
+    네 점(왼쪽 위부터 시계 방향). 가운데·차선 방향 길이·가로지르는 폭은 상자 그대로이고, 긴 변이 차선과 나란합니다.
+    lane_dir이 None이면 상자 네 꼭짓점입니다."""
+    x1, y1, x2, y2 = [float(v) for v in box[:4]]
+    if lane_dir is None:
+        return [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
+    ux, uy = lane_dir
+    if abs(uy) >= abs(ux):   # 세로 차선: 위아래 변은 가로 그대로, 옆 변이 차선을 따름
+        k, cy = ux / uy, (y1 + y2) / 2.0
+        return [[x1 + k * (y1 - cy), y1], [x2 + k * (y1 - cy), y1], [x2 + k * (y2 - cy), y2], [x1 + k * (y2 - cy), y2]]
+    k, cx = uy / ux, (x1 + x2) / 2.0
+    return [[x1, y1 + k * (x1 - cx)], [x2, y1 + k * (x2 - cx)], [x2, y2 + k * (x2 - cx)], [x1, y2 + k * (x1 - cx)]]
+
+
+def _yt_box_touches_polygon(box, poly):
+    """상자와 볼록 다각형(위험구역 네 점)이 겹치면 True."""
+    rect = np.array([[box[0], box[1]], [box[2], box[1]], [box[2], box[3]], [box[0], box[3]]], np.float32)
+    return cv2.intersectConvexConvex(rect, np.array(poly, np.float32))[0] > 0
+
+
+def yt_plc_target(plc, lane, cfg):
+    """PLC로 본 지금 크레인의 작업 차선. PLC 값을 쓸 수 없으면 None(영상만으로 판정).
+    {"cps_lane": CPS 차선(로그용, 없으면 None), "trolley_lane": 트롤리 위치가 든 차선(plc_lanes에 없으면 None),
+     "locked": 스프레더 잠김, "screen": 트롤리 차선의 화면 띠(없으면 None), "size": 매달린 컨테이너 규격(트윈이면 20ft 둘 = 40ft)}"""
+    if plc is None:
+        return None
+    row = next((row for row in cfg["plc_lanes"]
+                if row["trolley_mm"][0] <= plc["trolley_pos"] < row["trolley_mm"][1]), None)
+    return {"cps_lane": lane, "trolley_lane": row and row["lane"], "locked": plc["spreader_twistLock"],
+            "screen": row and row["screen"],
+            # 트윈이면 PLC가 길이를 400으로 보냅니다. 모드를 바꿀 때 길이·트윈이 1~33초 어긋나 둘 중 하나만 봐도 트윈입니다(2호기 11/27).
+            "size": "40ft" if plc["spreader_twinMode"] or plc["spreader_length"] == 400 else f"{plc['spreader_length']}ft"}
+
+
+def yt_plc_over(target, chassis_box, axis, frame_size):
+    """잠근 컨테이너가 이 YT(샤시 박스, 차선 방향 axis 1=세로) 위에 있는지: 잠김, 샤시 가운데가 트롤리 차선의
+    화면 띠 안. frame_size는 (가로, 세로) 픽셀입니다."""
+    if not target["locked"] or target["screen"] is None:
+        return False
+    cross = 0 if axis == 1 else 1   # 차선을 가로지르는 방향(세로 차선이면 x)
+    position = _yt_center(chassis_box)[cross] / frame_size[cross]
+    return target["screen"][0] <= position < target["screen"][1]
+
+
+@dataclass
+class _YTObj:
+    box: list
+    tid: int
+    score: float
+    name: str
+    cls: int = -1
+
+
+def yt_unit_head(u):
+    """운전자 하차 구역 기준 헤드: 마지막으로 검출된 헤드(head_last), 없으면 정차 때 기억한 자리(head_box).
+    감시 중에는 다시 세는 기준 미만으로 움직여도 기억 자리를 안 고쳐서(헤드압착·정차 판단용), 하차 구역은 최신 헤드를 따라갑니다(12/10 사용자)."""
+    return u.get("head_last") or u["head_box"]
+
+
 def _yt_event_object(label, box, score, raw_tid, class_id):
     """공통 처리(사진·궤적·관제 detectedObjects)에 넘기는 객체입니다. 번호는 topdown 공통 규칙(TOPDOWN_TID_BASE +
     추적 번호)이고, 궤적을 찾을 수 있게 추적기 번호(raw_tid)를 함께 넣습니다."""
@@ -4725,6 +5547,423 @@ def _yt_parse_tracks(tracks):
         name = TOPDOWN_CLASS_NAMES[class_id] if 0 <= class_id < len(TOPDOWN_CLASS_NAMES) else f"class_{class_id}"
         objects.append(_YTObj([float(v) for v in row[:4]], int(row[4]), float(row[5]), name, class_id))
     return objects
+
+
+def _yt_pair_heads(heads, chassis, half_classes=()):
+    """헤드마다 차선 방향으로 붙어 있는 샤시를 짝짓습니다. 샤시가 안 보이면 None.
+    반 샤시(half_classes)는 비어 있는 절반만 잡히므로, 헤드와 그 사이에 실린 20ft(상자 길이)만큼 떨어져 있어도 짝짓습니다."""
+    pairs, used = [], set()
+    for head in sorted(heads, key=lambda obj: -obj.score):
+        best, best_gap = None, None
+        for index, ch in enumerate(chassis):
+            if index in used:
+                continue
+            axis = 1 if (ch.box[3] - ch.box[1]) >= (ch.box[2] - ch.box[0]) else 0
+            cross = 1 - axis
+            cross_len = ch.box[cross + 2] - ch.box[cross]
+            overlap = min(head.box[cross + 2], ch.box[cross + 2]) - max(head.box[cross], ch.box[cross])
+            if overlap < 0.5 * min(cross_len, head.box[cross + 2] - head.box[cross]):
+                continue
+            gap = max(0.0, max(head.box[axis], ch.box[axis]) - min(head.box[axis + 2], ch.box[axis + 2]))
+            max_gap = cross_len + (ch.box[axis + 2] - ch.box[axis] if ch.name in half_classes else 0.0)
+            if gap > max_gap:
+                continue
+            if best_gap is None or gap < best_gap:
+                best, best_gap = index, gap
+        if best is not None:
+            used.add(best)
+        pairs.append((head, chassis[best] if best is not None else None))
+    return pairs
+
+
+class _YTUnit:
+    """한 자리에 멈춘 YT 한 대의 양하 감시 상태. 헤드+샤시, 헤드만(헤드 뒤에 가상 샤시), 샤시만 보인 YT가 있습니다(11/28).
+    head나 chassis 중 하나는 None일 수 있습니다(chassis가 None이면 hint로 가상 샤시를 만듦)."""
+    from_container = False   # 정차한 컨테이너로 만든 YT(container_units): HDS 구역만, 헤드압착 안 셈
+    from_spreader = False    # 멈춘 스프레더로 만든 YT(spreader_units, from_container도 참): sp_key 스프레더 자리, sp_moved 움직인 적 있음
+    sp_key = sp_anchor = None
+    sp_moved = False
+    sp_zone = None           # 영상 방식에서 스프레더로 켠·끈 위험구역 상태(바뀔 때만 로그)
+    kept_cycle = kept_until = None   # 잠김 동안 감시 유지(keep_while_locked): 로그를 남긴 감시 회차, 유지한 마지막 프레임 시각
+
+    def __init__(self, uid, head, chassis, t, half=False, name="", hint=None):
+        self.uid = uid
+        self.name = name   # 로그의 카메라 이름(CAM:번호(ip))
+        self.waited = False   # 이번 정차에서 "정차 시간이 찼는데 감시를 못 켬"을 남겼는지
+        self.half = half   # 반 샤시(상자 = 비어 있는 절반)
+        self.cycle = 0
+        self.armed = False
+        self.armed_at = None
+        self.stop_since = t
+        self.empty_seen = None
+        self.cover_seen = None   # 샤시만 본 YT 자리에 짐·스프레더가 보인 시각(arm_on_cover)
+        self.head_seen = None if head is None else t
+        self.last_seen = t
+        self.head = head
+        self.chassis = chassis   # 마지막으로 본 빈·반 샤시(샤시만 보인 YT에 헤드를 짝지을 때, view의 헤드 대신)
+        self.travel = None       # 헤드가 마지막으로 달려온 (dx, dy). 가상 샤시를 그 반대쪽(지나온 쪽)에 둡니다.
+        # 헤드를 봤으면 헤드 가운데로, 샤시만 봤으면 샤시 가운데로 정지를 잽니다.
+        self.anchor = _yt_center((head or chassis).box)
+        self.drive_from = self.anchor   # travel을 재는 기준점(헤드가 헤드 길이 이상 달릴 때마다, 갠트리 이동 중에 옮김)
+        self.container = None
+        self.container_seen = None
+        self.evaluation = None
+        self.dev_since = None
+        self.drop = None          # PLC 낙하 위치 방식(plc_drop)에서 이 YT가 낙하 바닥면에 걸린 상태(check_drop)
+        self.drop_since = None
+        self.drop_logged = None   # "헤드를 못 봄" 로그를 남긴 창 번호(창마다 한 번)
+        self.loaded_seen = None   # 이 YT 샤시 위에 컨테이너가 마지막으로 잡힌 시각(선적 건너뛰기, loaded_pass_sec)
+        self.loaded_boxes = []    # 그때 컨테이너 상자들(트윈 20ft는 둘)
+        self.pass_logged = None   # "선적이라 건너뜀" 로그를 남긴 창 번호
+        # 스프레더 방식(spreader_proxy): F가 이 YT 자리에 닿아 있는지(None = 방식 안 씀), 마지막으로 닿은 시각, 화면·기록용 값
+        self.spreader_over = None
+        self.spreader_seen = None
+        self.drop_box = None
+        self.proxy = None
+        # PLC·CPS로 본 이 YT: None(영상만) 또는 {"over": 잠근 컨테이너가 이 YT 위(yt_plc_over), "size", "cps_lane",
+        # "trolley_lane"}. YTDischargeMonitor.update가 프레임마다 정합니다.
+        self.plc = None
+        if chassis is None:
+            self.set_virtual(head.box, hint)
+        else:
+            # "detected" 헤드+샤시, "virtual" 헤드만(가상 샤시), "chassis_only" 샤시만(헤드 상자 = 샤시 상자)
+            self.chassis_source = "detected" if head is not None else "chassis_only"
+            self.set_geometry((head or chassis).box, chassis.box)
+
+    def set_geometry(self, head_box, chassis_box, half=None):
+        if half is not None:
+            self.half = bool(half)
+        self.head_box = list(head_box)
+        self.chassis_box = list(chassis_box)
+        width, height = chassis_box[2] - chassis_box[0], chassis_box[3] - chassis_box[1]
+        self.axis = 1 if height >= width else 0
+        # length = 샤시 전체(40ft) 길이. 반 샤시 상자는 그 절반이라 2배로 봅니다.
+        self.length = max(1.0, max(width, height) * (2.0 if self.half else 1.0))
+        self.width = max(1.0, min(width, height))
+        # 0 = 헤드를 못 봐 어느 쪽이 헤드인지 모름(샤시만 보인 YT)
+        self.head_side = 0 if self.head is None else \
+            1 if _yt_center(head_box)[self.axis] > _yt_center(chassis_box)[self.axis] else -1
+
+    def set_virtual(self, head_box, hint):
+        """샤시가 안 보인 YT: 헤드 뒤(지나온 쪽)에 가상 샤시(전체 길이)를 둡니다. 차선 방향·크기·간격은 이 카메라에서
+        마지막으로 본 헤드+샤시 짝(hint, YTDischargeMonitor._learn_chassis), 짝을 본 적 없으면 virtual_chassis 값입니다.
+        헤드 쪽은 헤드가 멈추기 전 움직인 방향(YT는 헤드가 앞)이고, 처음부터 서 있었으면 virtual_chassis.head_side입니다."""
+        axis = {"y": 1, "x": 0}.get(hint["axis"])
+        if axis is None:
+            # 헤드 상자는 정사각형에 가까워 움직인 방향을 먼저 보고, 그것도 없으면 짧은 변을 차선 방향으로 봅니다.
+            axis = (1 if abs(self.travel[1]) >= abs(self.travel[0]) else 0) if self.travel else \
+                (1 if head_box[3] - head_box[1] <= head_box[2] - head_box[0] else 0)
+        cross = 1 - axis
+        # 40ft 샤시(약 12.2m) ÷ 위에서 본 헤드 길이(약 2.7m) ≈ 4.5. 폭은 헤드 ≈ 샤시(약 2.5m)입니다.
+        length = hint["length_px"] or 4.5 * (head_box[axis + 2] - head_box[axis])
+        width = hint["width_px"] or head_box[cross + 2] - head_box[cross]
+        gap = float(hint["gap_px"] or 0.0)
+        side = hint["head_side"] if not self.travel or not self.travel[axis] else (1 if self.travel[axis] > 0 else -1)
+        box = [0.0] * 4
+        if side > 0:   # 헤드가 큰 좌표 쪽이면 샤시는 작은 좌표 쪽
+            box[axis], box[axis + 2] = head_box[axis] - gap - length, head_box[axis] - gap
+        else:
+            box[axis], box[axis + 2] = head_box[axis + 2] + gap, head_box[axis + 2] + gap + length
+        middle = (head_box[cross] + head_box[cross + 2]) / 2.0
+        box[cross], box[cross + 2] = middle - width / 2.0, middle + width / 2.0
+        self.chassis_source = "virtual"
+        self.set_geometry(head_box, box, False)
+
+    def disarm(self):
+        self.armed = False
+        self.armed_at = None
+        self.container = None
+        self.container_seen = None
+        self.evaluation = None
+        self.dev_since = None
+        self.drop = self.drop_since = None
+
+    def observe(self, head, chassis, t, cfg, hint, gantry=False):
+        """이번 프레임의 헤드·샤시를 반영합니다(둘 중 하나는 None일 수 있음). gantry는 PLC로 본 갠트리 이동 중(최근 5초)."""
+        if chassis is not None:
+            self.chassis = chassis
+        if head is None and self.head is not None:
+            # 헤드로 재는 YT인데 이번 프레임은 그 자리(샤시 박스 안)에 샤시만 보임: 샤시를 본 것으로만 둡니다.
+            # 다만 샤시가 유닛 샤시 자리에서 움직였으면 새 정차로 다시 셉니다. 그러면 옛 헤드(head_seen < stop_since)는
+            # 낙하 판정에 안 씁니다(11/29 YT가 굴러 들어오며 한 번 잡힌 헤드가 남아 헤드압착 오알람 5건, 02:25는 초당 6px로
+            # 기어 오며 감시가 켜짐). 기준은 헤드와 같습니다(감시 전 stop_move_ratio, 감시 중 depart_move_ratio. 서 있는 샤시 상자는 2~3px 흔들림).
+            shift = None if chassis is None else [
+                b - a for a, b in zip(_yt_center(self.chassis_box), _yt_center(chassis.box))]
+            limit = (cfg["depart_move_ratio"] if self.armed else cfg["stop_move_ratio"]) * self.length
+            if shift is not None and math.hypot(*shift) > limit:
+                self.log_restart(t, cfg, f"헤드 없이 샤시 {math.hypot(*shift):.0f}px 움직임(기준 {limit:.0f}px)")
+                dx, dy = shift
+                self.anchor = (self.anchor[0] + dx, self.anchor[1] + dy)
+                self.stop_since = t
+                self.waited = False
+                self.disarm()
+                self.chassis_source = "detected"
+                self.set_geometry([self.head_box[0] + dx, self.head_box[1] + dy, self.head_box[2] + dx, self.head_box[3] + dy],
+                                  chassis.box, chassis.name in cfg["half_chassis_classes"])
+            self.empty_seen = self.last_seen = t
+            return
+        if head is not None and self.head is None:
+            # 샤시만 보던 YT에 헤드가 붙음: 한 YT로 합쳐 정차 시간은 이어 세고, 이제부터 헤드로 잽니다.
+            self.head = head
+            self.anchor = self.drive_from = _yt_center(head.box)
+            self.chassis_source = "detected"
+            self.set_geometry(head.box, self.chassis_box)
+        box = (head or chassis).box
+        center = _yt_center(box)
+        ratio = cfg["depart_move_ratio"] if self.armed else cfg["stop_move_ratio"]
+        moved = math.dist(center, self.anchor) > ratio * self.length
+        if moved:
+            # YT가 움직였으면 새 정차로 보고 처음부터 다시 판단합니다.
+            self.log_restart(t, cfg, f"{'헤드' if head is not None else '샤시'} {math.dist(center, self.anchor):.0f}px "
+                                     f"움직임(기준 {ratio * self.length:.0f}px)")
+            dx, dy = center[0] - self.anchor[0], center[1] - self.anchor[1]
+            if head is not None:
+                # 가상 샤시 방향(travel)은 실제로 달려온 이동으로만 정합니다: 기준점에서 차선 방향으로 헤드 길이 이상.
+                # 상자 흔들림(정지 기준 8~13px)은 정차만 다시 세고, 갠트리 이동 중(화면이 통째로 밀림)은 기준점만 옮깁니다(11/28).
+                drive = (center[0] - self.drive_from[0], center[1] - self.drive_from[1])
+                if gantry:
+                    self.drive_from = center
+                elif abs(drive[self.axis]) >= head.box[self.axis + 2] - head.box[self.axis]:
+                    self.travel = drive
+                    self.drive_from = center
+            self.anchor = center
+            self.stop_since = t
+            self.waited = False
+            self.empty_seen = None
+            self.disarm()
+            if chassis is None and self.chassis_source != "virtual":
+                self.set_geometry(head.box, [self.chassis_box[0] + dx, self.chassis_box[1] + dy,
+                                             self.chassis_box[2] + dx, self.chassis_box[3] + dy])
+        if chassis is not None and (moved or not self.armed or self.chassis_source == "virtual"):
+            # 감시 전에는 최신 박스를 따라가고, 감시 중에는 정차 위치(와 빈·반 샤시)를 고정합니다.
+            # 가상 샤시는 감시 중이어도 짝지은 샤시가 보이면 그 샤시로 바꿉니다.
+            if head is not None:
+                self.chassis_source = "detected"
+            self.set_geometry(box, chassis.box, chassis.name in cfg["half_chassis_classes"])
+        elif chassis is None and self.chassis_source == "virtual" and (moved or not self.armed):
+            self.set_virtual(head.box, hint)
+        if head is not None:
+            self.head = head
+            self.head_seen = t
+        self.last_seen = t
+        if chassis is not None and chassis.name in cfg["empty_chassis_classes"]:
+            self.empty_seen = t
+
+    def log_restart(self, t, cfg, reason):
+        """감시가 끝나거나, 정차 시간(arm_stop_sec)의 절반 넘게 센 정차가 처음부터 다시 시작될 때 이유를 한 줄 남깁니다
+        (거의 다 됐다 실패한 순간, 정탐·오탐 분석용)."""
+        stopped = t - self.stop_since
+        if self.armed:
+            logger.info(f"[YT] {self.name} YT{self.uid} 감시 끝(감시 {t - self.armed_at:.1f}초): {reason}")
+        elif stopped >= cfg["arm_stop_sec"] / 2:
+            logger.info(f"[YT] {self.name} YT{self.uid} 정차 {stopped:.1f}초에서 처음부터 다시 셈: {reason}")
+
+    def _log_deviation_end(self, t, cfg, reason):
+        """알람 기준(deviation_hold_sec)의 절반 넘게 이어진 이탈이 끝날 때 몇 초였는지 남깁니다."""
+        hold = cfg["deviation_hold_sec"]
+        if self.dev_since is None or t - self.dev_since < hold / 2:
+            return
+        result = "알람 기준 채움" if t - self.dev_since >= hold else f"알람 기준 {hold:g}초 못 채움"
+        logger.info(f"[YT] {self.name} YT{self.uid} 이탈 {t - self.dev_since:.1f}초 만에 끝남({result}): {reason}")
+
+    def update_arming(self, t, cfg):
+        if self.armed:
+            return
+        # 정차 시간이 찬 순간 헤드나 빈·반 샤시 중 하나를 release_sec(3초) 안에 봤으면 켭니다(빈 샤시가 없어도 됨, 11/28:
+        # 226은 빈·반 샤시를 20%만 잡음). 짐 실은 YT도 켜지지만 스프레더에 매달린 컨테이너가 없으면 알람할 것이 없습니다.
+        # 본 시각은 정차 시작 + arm_reseen_sec 뒤여야 합니다(정차 첫 순간에만 본 지나간 자리 유닛 막기, 12/03).
+        reseen_from = self.stop_since + float(cfg.get("arm_reseen_sec", 0.0))
+        seen = [f"{what} {t - at:.1f}초 전" for what, at in (("헤드", self.head_seen), ("빈·반 샤시", self.empty_seen),
+                                                                      ("그 자리 짐·스프레더", self.cover_seen))
+                if at is not None and at >= reseen_from and t - at <= cfg["release_sec"]]
+        if t - self.stop_since < cfg["arm_stop_sec"]:
+            return
+        if seen:
+            self.armed = True
+            self.armed_at = t
+            self.cycle += 1
+            source = {"detected": "", "virtual": "(가상 샤시)", "chassis_only": "(샤시만, 헤드 못 봄)"}[self.chassis_source]
+            logger.info(f"[YT] {self.name} YT{self.uid} 감시 시작: 정차 {t - self.stop_since:.1f}초, "
+                        f"{'·'.join(seen)}에 봄{source}")
+        elif not self.waited:
+            # 정차 시간이 찼는데 못 켠 이유를 이번 정차에 한 번만 남깁니다(조건이 채워지면 그때 켜짐).
+            self.waited = True
+            logger.info(f"[YT] {self.name} YT{self.uid} 정차 {t - self.stop_since:.1f}초가 찼는데 감시를 못 켬: "
+                        f"정차 {float(cfg.get('arm_reseen_sec', 0.0)):g}초 뒤에 헤드·빈 샤시를 "
+                        f"{cfg['release_sec']:g}초 안에 못 봄")
+
+    def load_area(self, cfg):
+        margin = cfg["load_margin_ratio"] * self.length
+        return _yt_expand(self.chassis_box, margin if self.axis == 0 else 0.0, margin if self.axis == 1 else 0.0)
+
+    def container_search_zone(self, cfg):
+        """하역 중 컨테이너를 찾는 범위: YT(헤드+샤시) 박스를 샤시 폭 × danger_margin_ratio만큼 넓힌 영역."""
+        margin = cfg["danger_margin_ratio"] * self.width
+        return _yt_expand(_yt_union(self.head_box, self.chassis_box), margin, margin)
+
+    def keep_alive(self, objects, t, cfg):
+        """감시 중에는 헤드가 안 보여도 그 자리(container_search_zone)에 YT 헤드·빈 샤시·컨테이너·스프레더·차량이 하나라도
+        보이면 YT가 있는 것으로 봅니다. 하역 중에는 헤드·샤시가 내려오는 짐·스프레더에 가려지고, 일반화물은 컨테이너로 잘 안
+        잡히지만 스프레더는 거의 늘 잡힙니다(226 검출률 98%, 11/28). YT가 출발하거나(observe) 그 자리에 release_sec 동안 아무것도 없으면 감시가 끝납니다."""
+        zone = self.container_search_zone(cfg)
+        if any(_yt_point_in_box(_yt_center(o.box), zone) for o in objects):
+            self.last_seen = t
+
+    def track_container(self, containers, spreaders, t, cfg):
+        if self.plc is not None and not self.plc["over"]:
+            # PLC·CPS로 보면 이 YT 위에 잠근 컨테이너가 없습니다. 검출 깜빡임이 아니므로 끊김 허용(lost_grace_sec) 없이 바로 비웁니다.
+            if self.container is not None:
+                self._log_deviation_end(t, cfg, "PLC·CPS로 보면 이 YT 위에 잠근 컨테이너가 없음")
+            self.container = self.container_seen = self.evaluation = self.dev_since = None
+            return
+        zone = self.container_search_zone(cfg)
+        chassis_center = _yt_center(self.chassis_box)
+        candidates = []
+        for obj in containers:
+            if not _yt_point_in_box(_yt_center(obj.box), zone):
+                continue
+            spreader = next((s for s in spreaders if _yt_intersection(obj.box, s.box)
+                             >= 0.3 * min(_yt_box_area(obj.box), _yt_box_area(s.box))), None)
+            if spreader is None:
+                continue
+            candidates.append((math.dist(_yt_center(obj.box), chassis_center), obj, spreader))
+        if candidates:
+            _, obj, spreader = min(candidates, key=lambda item: item[0])
+            size = self.plc["size"] if self.plc is not None else cfg["container_classes"][obj.name]
+            self.container = {"obj": obj, "size": size, "spreader": spreader}
+            self.container_seen = t
+            self.last_seen = t
+            self.evaluation = self.evaluate(obj, self.container["size"], cfg)
+            if self.evaluation["deviated"]:
+                self.dev_since = self.dev_since if self.dev_since is not None else t
+            else:
+                self._log_deviation_end(t, cfg, "적재영역 안으로 돌아옴")
+                self.dev_since = None
+        elif self.container is not None and t - self.container_seen > cfg["lost_grace_sec"]:
+            self._log_deviation_end(t, cfg, f"하역 중 컨테이너를 {t - self.container_seen:.1f}초 동안 못 봄")
+            self.container = None
+            self.container_seen = None
+            self.evaluation = None
+            self.dev_since = None
+
+    def check_drop(self, drop, t, cfg):
+        """PLC 낙하 위치 방식(plc_drop, 11/28): 창이 열린 동안 짐이 내려앉을 바닥면 F(drop["box"])에 걸린 시간을 셉니다.
+        이번 정차에서 헤드를 봤으면 헤드 상자가 F에 min_ioa 넘게 들어감(head_under_load). 헤드가 지금 보이면 지금 상자만 쓰고,
+        안 보이면(짐에 가려졌을 때 대비) 마지막으로 본 헤드 상자를 본 지 head_memory_sec 안이고 F에 head_memory_min_ioa 넘게
+        들 때만 씁니다(12/08). 가로로 비켜 내리는 건 정상 작업이라 헤드가 F 밖이면 안 셉니다.
+        헤드를 못 봤으면 F가 샤시 앞뒤 끝 밖으로 overhang_px 넘게 나감(head_unseen_overhang: 안 보이는 헤드가 그 끝에 있을 수 있음)."""
+        self.container = self.container_seen = self.evaluation = self.dev_since = None   # 이 방식에서는 컨테이너 이탈을 안 셈
+        hit = None
+        if drop["open"] and drop.get("kind") != "carry" and float(cfg.get("loaded_pass_sec") or 0) > 0                 and self.loaded_seen is not None and self.loaded_seen >= self.stop_since                 and t - self.loaded_seen <= float(cfg["loaded_pass_sec"]) and drop.get("box")                 and any(_yt_point_in_box(_yt_center(drop["box"]), b) for b in self.loaded_boxes):
+            # 샤시에 짐이 있는 YT로 빈 스프레더가 내려옴 = 그 짐을 집는 선적(스프레더는 짐 위에 내려앉음)
+            if self.pass_logged != drop["carry"]:
+                self.pass_logged = drop["carry"]
+                logger.info(f"[YT] {self.name} YT{self.uid} 샤시 위 컨테이너({t - self.loaded_seen:.1f}초 전에 봄)를 집으러 오는 빈 스프레더라 "
+                            f"헤드압착 판정 건너뜀(창 {drop.get('kind') or 'spreader'})")
+            self.drop = self.drop_since = None
+            return
+        if drop["open"]:
+            F = drop["box"]
+            if self.head is not None and self.head_seen >= self.stop_since:
+                box = self.head.box
+                source = "current" if self.head_seen == t else "remembered"
+                ioa = _yt_intersection(box, F) / max(1.0, _yt_box_area(box))
+                need = drop["min_ioa"] if source == "current" else max(drop["min_ioa"], cfg["head_memory_min_ioa"])
+                if source == "remembered" and t - self.head_seen > cfg["head_memory_sec"]:
+                    need = float("inf")   # 오래전에 본 헤드는 그 자리에 아직 있다고 보지 않음
+                if ioa >= need:
+                    hit = {"reason": "head_under_load", "box": list(box), "ioa": round(ioa, 3), "source": source}
+            elif _yt_intersection(self.chassis_box, F) > 0:
+                # shortcut: 세로 차선(226)만 봅니다(F와 같음). 가로 차선 카메라에 쓰려면 x 끝으로 바꿉니다.
+                # head_end(plc_drop): 헤드가 붙는 샤시 끝만 봄("top" 화면 위, "bottom" 아래, 없으면 양쪽). 226은 헤드가 늘 위쪽이라
+                # "top"(11/29 재생 746/746). 양쪽을 보면 40ft 샤시 뒤에 내린 20ft가 샤시 뒤쪽을 가려 샤시가 짧게 잡힐 때 뒤 끝으로
+                # 오알람(11/29 02:45). 반대 방향 YT가 나오면 다시 봄(사용자 11/29).
+                top, bottom = self.chassis_box[1] - F[1], F[3] - self.chassis_box[3]
+                over = {"top": top, "bottom": bottom}.get(drop.get("head_end"), max(top, bottom))
+                if self.drop_logged != drop["carry"]:
+                    self.drop_logged = drop["carry"]
+                    logger.info(f"[YT] {self.name} YT{self.uid} 낙하 위치가 샤시에 걸리는데 헤드를 못 봐 헤드압착 판정 못 함: "
+                                f"짐이 샤시 끝 밖으로 {over:.0f}px 나가는지로 봄(기준 {drop['overhang_px']:.0f}px)")
+                if over >= drop["overhang_px"]:
+                    hit = {"reason": "head_unseen_overhang", "box": list(self.chassis_box), "overhang_px": round(over, 1),
+                           "source": "unseen"}
+        if hit is None:
+            self.drop = self.drop_since = None
+            return
+        self.drop_since = t if self.drop_since is None else self.drop_since
+        hit["sec"] = round(t - self.drop_since, 2)
+        self.drop = hit
+
+    def evaluate(self, obj, size, cfg):
+        """컨테이너 중심을 하락 예측 지점으로 보고, 규격 길이만큼의 바닥면이 적재영역 안인지 봅니다.
+
+        매달린 컨테이너는 카메라에 가까워 박스가 실제보다 크게 보이므로 박스 크기 대신
+        샤시 길이에 대한 규격 비율(40ft=샤시 전체, 20ft=절반, 45ft=45/40)로 바닥면을 추정합니다.
+        반 샤시는 상자(비어 있는 절반)의 2배를 샤시 길이로 보므로, 20ft 바닥면이 그 빈 절반만 하고
+        적재영역도 빈 절반 + 앞뒤 여유(샤시 전체 길이의 load_margin_ratio)입니다.
+        """
+        axis, cross = self.axis, 1 - self.axis
+        start, end = self.chassis_box[axis], self.chassis_box[axis + 2]
+        margin = cfg["load_margin_ratio"] * self.length
+        half = self.length / 2.0 * {"20ft": 0.5, "40ft": 1.0, "45ft": 45 / 40}[size]
+        center = _yt_center(obj.box)
+        low, high = center[axis] - half, center[axis] + half
+        over_low = max(0.0, (start - margin) - low)
+        over_high = max(0.0, high - (end + margin))
+        cross_offset = center[cross] - _yt_center(self.chassis_box)[cross]
+        cross_out = abs(cross_offset) > cfg["cross_offset_ratio"] * self.width
+        head_over = over_high if self.head_side > 0 else over_low
+        tail_over = over_low if self.head_side > 0 else over_high
+        if self.head_side == 0 and max(over_low, over_high) > 0:
+            direction = "end"   # 샤시만 보인 YT: 헤드를 못 봐 어느 끝으로 넘쳤는지 모름
+        elif head_over > 0:
+            direction = "head"
+        elif tail_over > 0:
+            direction = "tail"
+        elif cross_out:
+            direction = "cross"
+        else:
+            direction = None
+        footprint = [0.0, 0.0, 0.0, 0.0]
+        footprint[axis], footprint[axis + 2] = low, high
+        footprint[cross] = center[cross] - self.width / 2.0
+        footprint[cross + 2] = center[cross] + self.width / 2.0
+        return {
+            "deviated": direction is not None,
+            "direction": direction,
+            "head_over_px": round(head_over, 1),
+            "tail_over_px": round(tail_over, 1),
+            "cross_offset_px": round(cross_offset, 1),
+            "over_ratio": round(max(head_over, tail_over) / self.length, 3),
+            "predicted_footprint": [round(v, 1) for v in footprint],
+        }
+
+    def view(self, t, cfg):
+        deviation_sec = t - self.dev_since if self.dev_since is not None else 0.0
+        container = None
+        if self.container is not None:
+            obj, spreader = self.container["obj"], self.container["spreader"]
+            container = {"label": obj.name, "size": self.container["size"], "box": list(obj.box),
+                         "tid": obj.tid, "score": obj.score, "class_id": obj.cls, "visible": self.container_seen == t,
+                         "spreader_box": list(spreader.box) if spreader is not None else None}
+        head = self.head or self.chassis   # 샤시만 보인 YT는 헤드 자리에 샤시(이벤트 객체도 샤시)
+        return {
+            "uid": self.uid, "cycle": self.cycle, "armed": self.armed,
+            "head_box": list(self.head_box), "chassis_box": list(self.chassis_box),
+            "head_last": list(self.head.box) if self.head is not None else None,   # 마지막으로 검출된 헤드(하차 구역 기준)
+            "head_seen_ago": None if self.head_seen is None else round(t - self.head_seen, 2),   # 헤드를 실제로 본 뒤 지난 초
+            "chassis_half": self.half, "chassis_length": round(self.length, 1),
+            "chassis_source": self.chassis_source,
+            "head_tid": head.tid, "head_score": head.score,
+            "head_label": head.name, "head_class_id": head.cls,
+            "axis": "y" if self.axis == 1 else "x", "head_side": self.head_side,
+            "stopped_sec": round(t - self.stop_since, 2),
+            "load_area": self.load_area(cfg),
+            "container": container, "evaluation": copy.deepcopy(self.evaluation),
+            "deviation_sec": round(deviation_sec, 2), "deviation_hold_sec": cfg["deviation_hold_sec"],
+            "plc": copy.deepcopy(self.plc), "drop": copy.deepcopy(self.drop),
+            "spreader_over": self.spreader_over, "proxy": copy.deepcopy(self.proxy),
+        }
 
 
 def yt_spreader_names(cfg):
@@ -7135,6 +8374,62 @@ class YTHeadCrushDetector(_YTDetectorBase):
         return triggered
 
 
+class _StaticSpots:
+    """제자리에서 안 움직이는 "사람" 검출 자리(바닥에 쌓인 콘 더미 등)를 찾습니다(사람 진입이 씀, 11/29).
+    BUCKET초마다 자리(가운데가 NEAR px 안)에 잡힌 상자의 중앙값 상자를 내고, 기준 상자에서 움직인 거리(_shift)가
+    still_px 안인 채로 static_sec 넘게 머물면 물체로 봅니다. 움직임이 still_px를 넘거나 GAP초 넘게 안 보이면 그 자리에서 다시
+    셉니다. 물체로 본 자리는 FORGET초 동안 안 보여도(짐·YT에 가려짐) 기억하고, match와 같은 허용(still_px × 2) 안에서 밀린 것은
+    다시 세지 않습니다. 12/07 4호기 246 바닥 표시가 10분 넘게 가려졌다가(옛 FORGET 600초) 또는 3px 밀려 180초를 다시 세는 사이
+    위험구역 3초로 HDS 오탐 2건을 냈습니다."""
+    BUCKET, NEAR, GAP, FORGET = 10.0, 12.0, 60.0, 1800.0
+
+    def __init__(self, static_sec, still_px):
+        self.static_sec, self.still_px = float(static_sec), float(still_px)
+        self.spots = []
+
+    def update(self, t, boxes):
+        b = int(t // self.BUCKET)
+        for box in boxes:
+            c = _yt_center(box)
+            near = [s for s in self.spots if math.dist(c, s["ref"]) <= self.NEAR]
+            spot = min(near, key=lambda s: math.dist(c, s["ref"])) if near else None
+            if spot is None:
+                spot = {"ref": c, "anchor": None, "since": None, "last_b": None, "b": b, "pts": [], "static": False}
+                self.spots.append(spot)
+            if spot["b"] != b:
+                self._close(spot)
+                spot["b"], spot["pts"] = b, []
+            spot["pts"].append(box)
+            spot["seen"] = t
+        self.spots = [s for s in self.spots if t - s["seen"] <= (self.FORGET if s["static"] else self.GAP)]
+
+    def _close(self, spot):
+        """끝난 BUCKET 하나의 중앙값으로 기준점을 이어 가거나 다시 셉니다. 3장 안 되면(깜빡임) 건너뜁니다."""
+        pts, b = spot["pts"], spot["b"]
+        if len(pts) < 3:
+            return
+        m = [float(v) for v in np.median(np.asarray(pts, dtype=float)[:, :4], axis=0)]
+        tol = 2 * self.still_px if spot["static"] else self.still_px
+        moved = spot["anchor"] is None or self._shift(m, spot["anchor"]) > tol
+        # 물체로 보기 전에는 중앙값이 GAP초 넘게 끊기면 다시 셈(다른 사람이 같은 자리에 섰다가 또 선 것을 잇지 않게)
+        lapsed = not spot["static"] and spot["last_b"] is not None and (b - spot["last_b"]) * self.BUCKET > self.GAP
+        if moved or lapsed:
+            spot["anchor"], spot["ref"], spot["since"] = m, _yt_center(m), b * self.BUCKET
+        spot["last_b"] = b
+        spot["static"] = (b + 1) * self.BUCKET - spot["since"] >= self.static_sec
+
+    @staticmethod
+    def _shift(a, b):
+        """두 상자가 움직인 거리(px): 가로·세로마다 양쪽 변 중 덜 움직인 변의 값, 그중 큰 쪽.
+        한쪽 변만 늘었다 줄었다 하는 상자(콘 더미 그림자, 11/29 10:04)는 그대로로, 통째로 옮겨 간 상자는 옮긴 만큼으로 봅니다."""
+        d = np.abs(np.subtract(a[:4], b[:4]))
+        return float(max(min(d[0], d[2]), min(d[1], d[3])))
+
+    def match(self, box):
+        """상자가 물체로 본 자리의 기준 상자에서 still_px × 2 안(_shift)이면 그 자리, 아니면 None."""
+        return next((s for s in self.spots if s["static"] and self._shift(box, s["anchor"]) <= 2 * self.still_px), None)
+
+
 class YTZonePersonDetector(_YTDetectorBase):
     """YT 양하 감시 중(YT 헤드나 빈·반 샤시가 5초 정지)에 위험구역(노랑) 안에 작업자가 있으면 알람합니다.
     위험구역은 감시 중인 YT마다 빈 샤시 박스로 만듭니다(yt_danger_zone, 가로 비율 danger_zone_width_ratio). PLC 낙하 위치
@@ -7770,6 +9065,294 @@ def wizard_receiver_site():
 # ==========================================
 
 
+class PacketRing:
+    """카메라 1대의 원본 H.264/HEVC 세그먼트 링버퍼.
+    FFmpeg와 GStreamer 모두 디코딩 전의 압축 영상을 보관하고 수신 프레임과 같은 PTS로 목록을 기록합니다."""
+    LIST_NAME = "list.csv"
+
+    def __init__(self, cam_key, cfg):
+        self.ring_sec = max(4.0, float(cfg["ring_sec"]))
+        # -c copy는 키프레임에서만 잘리므로 세그먼트는 최소 1초(실제로는 GOP 길이)입니다.
+        # 개수를 ring_sec+2로 두면 보존 시간이 ring_sec 이상으로 보장됩니다.
+        self.wrap = int(math.ceil(self.ring_sec)) + 2
+        safe_key = re.sub(r"[^0-9A-Za-z_.-]", "_", str(cam_key))
+        self.root = Path(cfg["ring_dir"]) / safe_key
+        self.gen = 0
+
+    def new_generation(self):
+        """재접속하면 PTS 기준이 달라지므로 연결마다 디렉터리를 새로 씁니다."""
+        self.gen += 1
+        self.root.mkdir(parents=True, exist_ok=True)
+        self._cleanup()
+        # 설정 변경으로 같은 카메라의 수신기가 새로 만들어져도 추출을 기다리는 이전 세대를 보존합니다.
+        gen_dir = self.root / f"{os.getpid()}_{time.monotonic_ns()}_{self.gen:04d}"
+        gen_dir.mkdir()
+        return gen_dir
+
+    def _cleanup(self):
+        """마지막 기록 후 ring_sec*3이 지난 이전 실행 디렉터리를 지웁니다(추출 대기 중인 요청 보호)."""
+        now = time.time()
+        for child in self.root.iterdir():
+            if not child.is_dir():
+                continue
+            try:
+                last = max([child.stat().st_mtime] + [f.stat().st_mtime for f in child.iterdir()])
+            except OSError:
+                continue
+            if now - last > self.ring_sec * 3:
+                shutil.rmtree(child, ignore_errors=True)
+
+    def segment_args(self, gen_dir):
+        # list_size를 wrap-1로 두어 지금 덮어쓰는 중인 파일이 목록에 남지 않게 합니다.
+        # muxdelay/muxpreload 0: mpegts 기본 지연(1.4초) 없이 라이브 showinfo PTS와 같은 값을 씁니다.
+        return ["-map", "0:v:0", "-an", "-c", "copy",
+                "-f", "segment", "-segment_time", "1", "-segment_format", "mpegts",
+                "-muxdelay", "0", "-muxpreload", "0", "-reset_timestamps", "0",
+                "-segment_wrap", str(self.wrap),
+                "-segment_list", str(gen_dir / self.LIST_NAME), "-segment_list_type", "csv",
+                "-segment_list_size", str(self.wrap - 1),
+                str(gen_dir / "seg_%03d.ts")]
+
+    @staticmethod
+    def read_list(gen_dir):
+        """[(파일명, 시작 PTS, 끝 PTS)] 시작 순. ffmpeg가 목록을 다시 쓰는 중이면 빈 목록일 수 있습니다."""
+        try:
+            text = (Path(gen_dir) / PacketRing.LIST_NAME).read_text(encoding="utf-8")
+        except OSError:
+            return []
+        entries = []
+        for line in text.splitlines():
+            parts = line.strip().split(",")
+            if len(parts) != 3:
+                continue
+            try:
+                entries.append((parts[0], float(parts[1]), float(parts[2])))
+            except ValueError:
+                continue
+        return sorted(entries, key=lambda e: e[1])
+
+    @staticmethod
+    def segments_for(gen_dir, t0, t1):
+        return [e for e in PacketRing.read_list(gen_dir) if e[2] > t0 and e[1] <= t1]
+
+    @staticmethod
+    def copy_segments(gen_dir, segs, tmp):
+        """원본 조각을 이어 쓰고 복사 중 덮어쓴 것으로 의심되는 파일 이름을 돌려줍니다.
+        최초 저장과 재현 구간 확장의 교체 조건은 호출자가 각각 결정합니다.
+        """
+        with open(tmp, "wb") as dst:
+            for name, _, _ in segs:
+                with open(gen_dir / name, "rb") as src:
+                    shutil.copyfileobj(src, dst)
+        listed = {(name, start) for name, start, _ in PacketRing.read_list(gen_dir)}
+        return [name for name, start, _ in segs if (name, start) not in listed]
+
+
+MPEGTS_PTS_WRAP_SEC = 2 ** 33 / 90000.0  # mpegts 시각(33비트, 90kHz)이 한 바퀴 도는 시간: 약 95443.7초(26.5시간)
+
+
+_GST_INIT_LOCK = threading.Lock()
+_GST = None
+
+
+def get_gst():
+    """FFmpeg 정상 수신 중에는 GStreamer를 불러오지 않습니다."""
+    global _GST
+    with _GST_INIT_LOCK:
+        if _GST is None:
+            # RTSP는 카메라에 직접 접속합니다. 일부 단말기에서 libproxy 자동 탐색 중
+            # 네이티브 모듈이 비정상 종료되므로 명시적인 GIO 설정이 없을 때만 끕니다.
+            os.environ.setdefault("GIO_USE_PROXY_RESOLVER", "dummy")
+            import gi
+            gi.require_version("Gst", "1.0")
+            from gi.repository import Gst
+            Gst.init(None)
+            _GST = Gst
+    return _GST
+
+
+def gst_decoder(codec, use_hw):
+    """카메라와 원본 파일에 같은 디코더를 씁니다. GPU가 안 되면 독립적인 CPU 디코더부터 찾습니다."""
+    Gst = get_gst()
+    if codec not in ("h264", "h265"):
+        raise ValueError(f"지원하지 않는 영상 코덱: {codec}")
+    if use_hw:
+        choices = [f"va{codec}dec", f"vaapi{codec}dec"]
+    else:
+        choices = ["libde265dec" if codec == "h265" else "openh264dec", f"avdec_{codec}"]
+    return next((name for name in choices if Gst.ElementFactory.find(name)), None)
+
+
+class GstPacketStream:
+    """RTSP의 영상 트랙 하나를 원본 보관과 추론으로 나눕니다. FFmpeg와 ffprobe를 실행하지 않습니다."""
+
+    def __init__(self, reader, use_hw):
+        self.reader = reader
+        self.use_hw = use_hw
+        self.mode = "gstreamer_vaapi_pipe" if use_hw else "gstreamer_cpu_pipe"
+        self.sink = self.parser = self.error = None
+        self.codec = self.decoder = None
+        self.ring_dir = None
+        self.starts = {}
+        self.closed = deque(maxlen=reader.packet_ring.wrap - 1 if reader.packet_ring else 1)
+        self.last_pts = None
+
+    def _location(self, mux, number, sample):
+        # 첫 압축 프레임의 PTS가 디코더와 같은 기준입니다. TS 먹서의 시각 오프셋은 쓰지 않습니다.
+        Gst = get_gst()
+        path = self.ring_dir / f"gst_{self.codec}_{number:09d}.ts"
+        buf = sample.get_buffer()
+        if buf.pts == Gst.CLOCK_TIME_NONE:
+            self.error = "원본 세그먼트의 시작 PTS가 없습니다."
+        else:
+            self.starts[path.name] = buf.pts / Gst.SECOND
+        return str(path)
+
+    def _closed_segment(self, message):
+        Gst = get_gst()
+        name = Path(message.get_string("location")).name
+        start = self.starts.pop(name)
+        end = message.get_value("running-time") / Gst.SECOND
+        if self.closed:
+            last, prev, _ = self.closed[-1]
+            if start <= prev:
+                raise ValueError("GStreamer 원본 구간의 PTS가 역행했습니다.")
+            self.closed[-1] = (last, prev, start)
+        self.closed.append((name, start, max(end, start)))
+        tmp = self.ring_dir / ".list.tmp"
+        tmp.write_text("".join(f"{n},{t0:.9f},{t1:.9f}\n" for n, t0, t1 in self.closed), encoding="utf-8")
+        tmp.replace(self.ring_dir / PacketRing.LIST_NAME)
+
+    def _on_pad(self, src, pad, pipeline):
+        """rtspsrc가 알려준 RTP 형식을 사용합니다. 주소는 파이프라인 문자열에 넣지 않습니다."""
+        Gst = get_gst()
+        try:
+            caps = pad.get_current_caps().get_structure(0)
+            if self.codec or caps.get_string("media") != "video":
+                return
+            self.codec = (caps.get_string("encoding-name") or "").lower()
+            self.decoder = gst_decoder(self.codec, self.use_hw)
+            if not self.decoder:
+                raise RuntimeError(f"{self.mode} {self.codec} 디코더가 없습니다.")
+            # PTS를 새로 매기는 videorate 대신 표시용 결과에서만 장수를 제한합니다.
+            # 원본은 키프레임부터 독립적으로 풀 수 있도록 매 IDR에 파라미터 세트를 넣습니다.
+            # H.264는 RTP 송신기가 슬라이스마다 SPS/PPS를 반복해도 한 프레임으로 묶어서 파서에 넘깁니다.
+            caps_filter = "video/x-h264,stream-format=avc,alignment=au ! " if self.codec == "h264" else ""
+            desc = (f"rtp{self.codec}depay name=depay ! {caps_filter}{self.codec}parse name=parser config-interval=-1 "
+                    f"! video/x-{self.codec},stream-format=byte-stream,alignment=au ! tee name=t "
+                    f"t. ! queue ! {self.decoder} ! videoscale "
+                    f"! video/x-raw,width=(int)[1,{int(self.reader.source_max_width)}],pixel-aspect-ratio=1/1 "
+                    "! videoconvert ! video/x-raw,format=BGR "
+                    "! appsink name=frames sync=false max-buffers=2 drop=true wait-on-eos=false ")
+            if self.ring_dir:
+                desc += (f"t. ! queue ! splitmuxsink name=ring muxer=mpegtsmux max-size-time={Gst.SECOND} "
+                         f"max-size-bytes=0 max-files={self.reader.packet_ring.wrap} async-finalize=false")
+            branch = Gst.parse_bin_from_description(desc, False)
+            branch.add_pad(Gst.GhostPad.new("sink", branch.get_by_name("depay").get_static_pad("sink")))
+            if self.ring_dir:
+                branch.get_by_name("ring").connect("format-location-full", self._location)
+            self.parser = branch.get_by_name("parser")
+            pipeline.add(branch)
+            if pad.link(branch.get_static_pad("sink")) != Gst.PadLinkReturn.OK:
+                raise RuntimeError("RTSP 영상 연결 실패")
+            if not branch.sync_state_with_parent():
+                raise RuntimeError("GStreamer 영상 분기 시작 실패")
+            self.sink = branch.get_by_name("frames")
+        except Exception as e:
+            self.error = str(e)
+
+    def _messages(self, bus, timeout=0):
+        Gst = get_gst()
+        msg = bus.timed_pop(timeout)
+        while msg:
+            if msg.type == Gst.MessageType.ERROR:
+                raise RuntimeError(msg.parse_error()[0].message)
+            if msg.type == Gst.MessageType.EOS:
+                return False
+            if msg.type == Gst.MessageType.ELEMENT:
+                fields = msg.get_structure()
+                if fields and fields.get_name() == "splitmuxsink-fragment-closed":
+                    self._closed_segment(fields)
+            msg = bus.pop()
+        return True
+
+    def frames(self):
+        Gst = get_gst()
+        reader = self.reader
+        cfg = reader.decode_cfg
+        pipeline = Gst.Pipeline.new(None)
+        src = Gst.ElementFactory.make("rtspsrc", None)
+        if not src:
+            raise RuntimeError("GStreamer rtspsrc 플러그인이 없습니다.")
+        src.set_property("location", reader.url)
+        Gst.util_set_object_arg(src, "protocols", str(cfg["gstreamer_protocols"] or "tcp"))
+        src.set_property("latency", int(cfg["gstreamer_latency_ms"]))
+        src.set_property("tcp-timeout", 3000000)
+        src.set_property("drop-on-latency", False)
+        if reader.packet_ring:
+            self.ring_dir = reader.packet_ring.new_generation()
+        pipeline.add(src)
+        handle = src.connect("pad-added", self._on_pad, pipeline)
+        bus = pipeline.get_bus()
+        count = 0
+        started = time.monotonic()
+        deadline = started + 10.0
+        last_slot = info = None
+        try:
+            if pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+                raise RuntimeError("GStreamer 재생 시작 실패")
+            while reader.running:
+                if self.error:
+                    raise RuntimeError(self.error)
+                if not self._messages(bus, 0 if self.sink else 50 * Gst.MSECOND):
+                    raise RuntimeError("GStreamer 스트림 종료")
+                if time.monotonic() > deadline:
+                    raise TimeoutError("GStreamer 프레임 수신 시간 초과")
+                if not self.sink:
+                    continue
+                sample = self.sink.emit("try-pull-sample", 200 * Gst.MSECOND)
+                if sample is None:
+                    continue
+                buf = sample.get_buffer()
+                if buf.pts == Gst.CLOCK_TIME_NONE:
+                    continue
+                pts = buf.pts / Gst.SECOND
+                if reader.max_fps:
+                    slot = int(pts * reader.max_fps)
+                    if slot == last_slot:
+                        continue
+                    last_slot = slot
+                if info is None:
+                    caps = self.parser.get_static_pad("src").get_current_caps().get_structure(0)
+                    info = (caps.get_value("width"), caps.get_value("height"), self.codec)
+                    if not info[0] or not info[1]:
+                        raise ValueError("원본 영상 해상도를 확인할 수 없습니다.")
+                    logger.info(f"[CAM:{reader.ip}] GStreamer 독립 수신 decoder={self.decoder} codec={self.codec}")
+                raw = sample.get_caps().get_structure(0)
+                w, h = raw.get_value("width"), raw.get_value("height")
+                data = buf.extract_dup(0, buf.get_size())
+                frame = np.ndarray((h, w, 3), dtype=np.uint8, buffer=data, strides=((w * 3 + 3) & ~3, 3, 1))
+                target = reader._scaled_output_shape(*info[:2])
+                if (w, h) != target:
+                    frame = cv2.resize(frame, target, interpolation=cv2.INTER_AREA)
+                self.last_pts = pts
+                deadline = time.monotonic() + WATCHDOG_TIMEOUT
+                count += 1
+                yield frame, pts, None, self.mode, info, self.ring_dir
+        finally:
+            # 마지막 조각도 닫고 목록에 싣습니다. 고장 난 스트림을 무한정 기다리지는 않습니다.
+            try:
+                if count and self.ring_dir and pipeline.send_event(Gst.Event.new_eos()):
+                    until = time.monotonic() + 1.0
+                    while time.monotonic() < until and self._messages(bus, 50 * Gst.MSECOND):
+                        pass
+            except Exception as e:
+                logger.warning(f"[CAM:{reader.ip}] GStreamer 마지막 원본 정리 실패: {reader._short_external_output(e)}")
+            src.disconnect(handle)
+            pipeline.set_state(Gst.State.NULL)
+            logger.info(f"[CAM:{reader.ip}] {self.mode} 종료 {time.monotonic()-started:.1f}초 동안 {count}장 수신")
+
+
 class FullResExtractor:
     """이벤트 구간 [t0, t1]의 원본 프레임을 링버퍼 세그먼트에서 디코딩해 이벤트 폴더에 저장합니다.
     카메라마다 워커 1개로 직렬 처리합니다(카메라끼리는 동시에). 한 건에 약 10~13초라, 워커 하나를 모든 카메라가
@@ -8340,6 +9923,232 @@ def request_fullres_capture(cam, event_name, event_id, event_fid, bbox, inferenc
     return out_dir
 
 
+# ==========================================
+# 번호판 펴기: 번호판 모서리 4점(pose_plate.onnx, CPU) → 실제 번호판 비율의 반듯한 직사각형
+# ==========================================
+# 번호판 OCR(plate_ocr.onnx)은 편 번호판으로 학습했습니다. 그래서 읽기 전에 폅니다(_plr_on_fullres).
+# 173의 flatten.py(OCR 학습 사진을 편 코드)를
+# 옮긴 것입니다. 계산이 달라지면 학습 사진과 어긋나므로, 고칠 때는 173 test 사진으로 flatten.py와 결과가 같은지 다시 봅니다.
+PLATE_FLAT_RATIO = {"long": 520 / 110, "short": 2.0}   # 긴 번호판 520x110, 짧은·두 줄 번호판(335x155·335x170·440x220)은 2:1 하나로
+PLATE_FLAT_KIND_SPLIT = 2.6     # 보이는 가로/세로가 이 값 이상이면 긴 번호판
+PLATE_FLAT_CONTEXT = 0.35       # 모서리 모델에 넣는 크롭 = 번호판 상자 둘레를 이만큼 넓힌 것(모델 학습 크롭과 같음)
+PLATE_FLAT_PAD = 0.10           # 편 사진 둘레 여백(원본의 실제 둘레가 들어감)
+PLATE_FLAT_MIN_BOX = 0.25       # 모서리 모델이 번호판으로 본 점수가 이 값 이하면 못 찾은 것(no_plate)
+PLATE_FLAT_MIN_KPT = 0.5        # 4점 점수 중 가장 낮은 것이 이보다 낮으면 펴지 않음(low_kpt)
+PLATE_FLAT_MIN_PLATE_H = 10.0   # 번호판 세로(px)가 이보다 작으면 펴지 않음(small)
+PLATE_FLAT_MAX_W = 640          # 편 사진 가로 상한(px, 여백 제외)
+PLATE_FLAT_SIZE = 320           # 모서리 모델 입력(정사각 px)
+
+
+def plate_quad_sides(q):
+    """4점(왼위·오위·오아래·왼아래)의 (가로, 세로) = 마주 보는 변의 평균 길이."""
+    w = (np.linalg.norm(q[1] - q[0]) + np.linalg.norm(q[2] - q[3])) / 2
+    h = (np.linalg.norm(q[3] - q[0]) + np.linalg.norm(q[2] - q[1])) / 2
+    return float(w), float(h)
+
+
+def plate_quad_kind(q):
+    """긴 번호판 "long" / 짧은·두 줄 번호판 "short"."""
+    w, h = plate_quad_sides(q)
+    return "long" if w / max(h, 1e-6) >= PLATE_FLAT_KIND_SPLIT else "short"
+
+
+def check_plate_quad(q, shape, min_plate_h=PLATE_FLAT_MIN_PLATE_H):
+    """펼 수 있는 4점이면 "", 아니면 이유(small: 너무 작음, bad_quad: 사각형이 뒤틀림, out_of_image: 화면 밖으로 잘림).
+    shape: 4점 좌표가 놓인 사진(원본 프레임) 크기."""
+    w, h = plate_quad_sides(q)
+    if h < min_plate_h or w < 1.5 * min_plate_h:
+        return "small"
+    c = q.reshape(-1, 1, 2).astype(np.float32)
+    if not cv2.isContourConvex(c) or cv2.contourArea(c) < 0.5 * w * h:
+        return "bad_quad"
+    if q[1][0] - q[0][0] <= 0 or q[2][0] - q[3][0] <= 0 or q[3][1] - q[0][1] <= 0 or q[2][1] - q[1][1] <= 0:
+        return "bad_quad"                                     # 점 순서가 뒤집힘
+    for i in range(4):                                        # 모서리 각 40~140도
+        a, b = q[i - 1] - q[i], q[(i + 1) % 4] - q[i]
+        ang = math.degrees(math.acos(float(np.clip(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-6), -1, 1))))
+        if not 40 <= ang <= 140:
+            return "bad_quad"
+    top, bot = np.linalg.norm(q[1] - q[0]), np.linalg.norm(q[2] - q[3])
+    lef, rig = np.linalg.norm(q[3] - q[0]), np.linalg.norm(q[2] - q[1])
+    if min(top, bot) / max(top, bot) < 0.5 or min(lef, rig) / max(lef, rig) < 0.5 or not 1.0 <= w / h <= 8.0:
+        return "bad_quad"
+    H, W = shape[:2]
+    tol = 2 + 0.05 * h                                        # 화면 밖으로 이만큼 넘게 나가면 잘린 번호판
+    if q[:, 0].min() < -tol or q[:, 1].min() < -tol or q[:, 0].max() > W - 1 + tol or q[:, 1].max() > H - 1 + tol:
+        return "out_of_image"
+    return ""
+
+
+def warp_plate_quad(src, q, kind=None, pad=PLATE_FLAT_PAD, max_w=PLATE_FLAT_MAX_W):
+    """4점을 실제 번호판 비율로 폅니다(src에서 보간 1번). 해상도는 번호판이 가진 화소 수를 그대로 둡니다(줄이지 않음)."""
+    r = PLATE_FLAT_RATIO[kind or plate_quad_kind(q)]
+    top, bot = np.linalg.norm(q[1] - q[0]), np.linalg.norm(q[2] - q[3])
+    lef, rig = np.linalg.norm(q[3] - q[0]), np.linalg.norm(q[2] - q[1])
+    W = min(max(top, bot, max(lef, rig) * r), max_w)          # 가로·세로 중 화소가 더 많은 쪽 기준
+    Hh = W / r
+    mx, my = W * pad, Hh * pad
+    dst = np.float32([[mx, my], [mx + W, my], [mx + W, my + Hh], [mx, my + Hh]])
+    M = cv2.getPerspectiveTransform(q.astype(np.float32), dst)
+    return cv2.warpPerspective(src, M, (int(round(W + 2 * mx)), int(round(Hh + 2 * my))),
+                               flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+
+
+class PlateFlattener:
+    """번호판 모서리 4점 찾기(YOLO11s-pose, 입력 320x320, CPU ONNX)와 펴기.
+    모델 출력 [1, 17, 2100]: 후보마다 상자 cx·cy·w·h, 번호판 점수, 4점(왼위·오위·오아래·왼아래)의 x·y·점수."""
+
+    def __init__(self, model_path, threads=2):
+        import onnxruntime as ort
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = max(1, int(threads))
+        options.inter_op_num_threads = 1
+        self.session = ort.InferenceSession(model_path, options, providers=["CPUExecutionProvider"])
+        self._input = self.session.get_inputs()[0].name
+
+    def locate(self, crop):
+        """번호판 둘레 크롭에서 4점을 찾습니다 → (4점(크롭 좌표) 또는 None, 번호판 점수, 4점 점수 중 가장 낮은 것).
+        전처리·좌표 되돌리기는 ultralytics(flatten.py가 쓴 것)와 같습니다: 비율을 지켜 320에 맞추고 남는 곳은 회색 114,
+        되돌릴 때 여백은 반올림 전 값으로 빼고 크롭 밖으로 나간 점은 크롭 끝으로 당깁니다."""
+        h, w = crop.shape[:2]
+        size = PLATE_FLAT_SIZE
+        r = min(size / h, size / w)
+        nw, nh = int(round(w * r)), int(round(h * r))
+        dw, dh = (size - nw) / 2.0, (size - nh) / 2.0
+        img = cv2.resize(crop, (nw, nh), interpolation=cv2.INTER_LINEAR) if (w, h) != (nw, nh) else crop
+        img = cv2.copyMakeBorder(img, int(round(dh - 0.1)), int(round(dh + 0.1)), int(round(dw - 0.1)), int(round(dw + 0.1)),
+                                 cv2.BORDER_CONSTANT, value=(114, 114, 114))
+        x = np.ascontiguousarray(img[:, :, ::-1].transpose(2, 0, 1)[None], dtype=np.float32) / 255.0
+        out = self.session.run(None, {self._input: x})[0][0]
+        i = int(out[4].argmax())                              # 가장 확실한 후보 하나
+        box_conf = float(out[4, i])
+        if box_conf <= PLATE_FLAT_MIN_BOX:
+            return None, 0.0, 0.0
+        k = out[5:, i].reshape(4, 3)
+        q = np.empty((4, 2), np.float32)
+        q[:, 0] = np.clip((k[:, 0] - (size - w * r) / 2.0) / r, 0, w)
+        q[:, 1] = np.clip((k[:, 1] - (size - h * r) / 2.0) / r, 0, h)
+        return q, box_conf, float(k[:, 2].min())
+
+    def flatten(self, image, box, origin=(0, 0), full_shape=None):
+        """번호판 하나를 폅니다.
+        image: 번호판 둘레가 PLATE_FLAT_CONTEXT 넘게 들어 있는 사진(원본 프레임, 또는 원본에서 origin (x, y)부터 잘라 낸 크롭),
+        box: 번호판 상자 [x1, y1, x2, y2](원본 좌표), full_shape: 원본 프레임 크기(없으면 image 크기).
+        반환 {"ok", "image": 편 사진(못 폈으면 None), "quad": 4점(원본 좌표, 못 찾았으면 None), "kind": long·short,
+              "reason": 못 편 이유(no_plate·low_kpt·small·bad_quad·out_of_image), "box_conf", "kpt_conf"}.
+        못 폈으면 부르는 쪽이 크롭을 그대로 읽습니다(OCR 학습 사진도 못 편 것은 그대로 썼음)."""
+        ox, oy = int(origin[0]), int(origin[1])
+        H, W = (full_shape if full_shape is not None else image.shape)[:2]
+        x1, y1, x2, y2 = (float(v) for v in box[:4])
+        ex, ey = (x2 - x1) * PLATE_FLAT_CONTEXT, (y2 - y1) * PLATE_FLAT_CONTEXT
+        cx1, cy1 = max(ox, 0, int(x1 - ex)), max(oy, 0, int(y1 - ey))
+        cx2, cy2 = min(int(W), int(math.ceil(x2 + ex))), min(int(H), int(math.ceil(y2 + ey)))
+        crop = image[cy1 - oy:cy2 - oy, cx1 - ox:cx2 - ox]
+        res = {"ok": False, "image": None, "quad": None, "kind": "", "reason": "no_plate", "box_conf": 0.0, "kpt_conf": 0.0}
+        if crop.shape[0] < 2 or crop.shape[1] < 2:
+            return res
+        q, box_conf, kpt_conf = self.locate(crop)
+        if q is None:
+            return res
+        q = q + np.float32([cx1, cy1])                        # 원본 좌표
+        res.update(quad=q, kind=plate_quad_kind(q), box_conf=box_conf, kpt_conf=kpt_conf,
+                   reason="low_kpt" if kpt_conf < PLATE_FLAT_MIN_KPT else check_plate_quad(q, (H, W)))
+        if res["reason"]:
+            return res
+        # image가 크롭이면 4점을 크롭 좌표로 옮겨 폅니다(편 결과는 원본 프레임에서 편 것과 같음).
+        res["image"] = warp_plate_quad(image, q - np.float32([ox, oy]), res["kind"])
+        res["ok"] = True
+        return res
+
+
+# ==========================================
+# 번호판 인식(PLR): 원본 프레임 → 번호판 검출(plate.dxnn, NPU) → 번호판 펴기(pose_plate.onnx, CPU)
+#                   → OCR(plate_ocr.onnx, CPU)
+# ==========================================
+
+
+PLATE_BAD_FORMAT_STATUS = "형식 불일치"     # 읽은 번호가 하나도 차량번호 형식에 안 맞음(finalize_plate)
+
+
+# 한국 번호판 형식: 신형 "12가3456"/"123가4567", 구형 지역 "서울12가3456"(지역 + 1~2자리)
+PLATE_REGIONS = ("서울", "부산", "대구", "인천", "광주", "대전", "울산", "세종", "경기", "강원",
+                 "충북", "충남", "전북", "전남", "경북", "경남", "제주")
+PLATE_HANGUL = set("가나다라마거너더러머버서어저고노도로모보소오조구누두루무부수우주아바사자배하허호육해공국합")
+PLATE_RE = re.compile(r"^(?:(" + "|".join(PLATE_REGIONS) + r")(\d{1,2})|(\d{2,3}))([가-힣])(\d{4})$")
+
+
+_PLATE_PREFIX_RES = [re.compile(p) for p in (
+    r"^\d{0,3}$", r"^\d{2,3}[가-힣]\d{0,4}$",
+    r"^(?:" + "|".join(PLATE_REGIONS) + r")\d{0,2}$", r"^(?:" + "|".join(PLATE_REGIONS) + r")\d{1,2}[가-힣]\d{0,4}$")]
+
+
+def plate_prefix_ok(text):
+    """text 뒤에 글자를 더 붙여 올바른 번호판이 될 수 있으면 True(형식 제한 디코딩용)."""
+    if len(text) <= 2 and not text[:1].isdigit() and any(r.startswith(text) for r in PLATE_REGIONS):
+        return True
+    if not any(p.match(text) for p in _PLATE_PREFIX_RES):
+        return False
+    m = re.search(r"\d([가-힣])\d*$", text)
+    return m is None or m.group(1) in PLATE_HANGUL
+
+
+def plate_shape(text):
+    """형식이 맞으면 자리 모양(지역/숫자/글자 구분 문자열), 아니면 None."""
+    m = PLATE_RE.match(text or "")
+    if not m or m.group(4) not in PLATE_HANGUL:
+        return None
+    head = (m.group(1) + "D" * len(m.group(2))) if m.group(1) else "D" * len(m.group(3))
+    return head + "H" + "DDDD"
+
+
+def plate_read_text(o, rule_min=0.5):
+    """OCR 결과 하나(o)에서 다수결에 쓰는 번호 (text, conf, source).
+    숫자·한글만 남기고, 형식이 깨졌으면 형식 제한 디코딩 결과(rule, 신뢰도 rule_min 이상)로 바꿉니다."""
+    text = re.sub(r"[^0-9가-힣]", "", o.get("text") or "")
+    conf, source = float(o.get("conf") or 0.0), "ocr"
+    rule = o.get("rule") or {}
+    if not plate_shape(text) and rule.get("text") and float(rule.get("conf") or 0.0) >= rule_min:
+        # 가장 확률 높은 글자만 이으면 형식이 깨졌지만, 2·3등 후보로 형식을 채운 결과가 충분히 그럴듯할 때
+        text, conf, source = rule["text"], float(rule["conf"]), "rule"
+    return text, conf, source
+
+
+def finalize_plate(rows):
+    """여러 프레임의 OCR 결과를 통째 다수결로 하나로 정합니다(가장 많이 읽힌 번호를 보냄).
+
+    1) 숫자·한글만 남깁니다. 형식(신형/구형 지역, 용도 글자)이 깨졌으면 형식 제한 디코딩 결과(rule, 신뢰도 0.5 이상)로 바꿔 봅니다.
+    2) 형식에 맞는 결과가 있으면 그중에서, 없으면 읽은 결과 전체에서 가장 많이 나온 번호를 고릅니다(같으면 신뢰도 합이 큰 쪽).
+       예: 5장 중 A 3장, B 2장 → A.
+    3) 상태(관제 plateStatus, 참고용): 형식에 맞는 결과의 60% 이상(2장 이상)이 같거나 1장뿐인데 신뢰도 0.9 이상이면 '확정',
+       형식은 맞는데 표가 갈리면 '불확실', 형식에 맞는 결과가 없으면 '형식 불일치', 번호판을 못 찾았으면 '미인식'.
+       '형식 불일치'는 번호를 관제로 보내지 않고 ghost 폴더에 남깁니다(plate_number_missing_reason). 그 밖에는 상태와
+       상관없이 고른 번호를 보냅니다. 후보별 표는 plr_meta.json final.candidates에 남깁니다."""
+    reads = []
+    for r in rows:
+        for backend, o in ((r.get("plate") or {}).get("ocr") or {}).items():
+            text, conf, source = plate_read_text(o)
+            if text:
+                reads.append({"text": text, "conf": conf, "backend": backend, "source": source, "shape": plate_shape(text)})
+    if not reads:
+        return {"text": "", "status": "미인식", "support": 0, "valid_reads": 0, "reads": 0}
+    valid = [r for r in reads if r["shape"]]
+    votes = {}
+    for r in valid or reads:
+        n, conf_sum = votes.get(r["text"], (0, 0.0))
+        votes[r["text"]] = (n + 1, conf_sum + r["conf"])
+    text = max(votes, key=lambda t: votes[t])           # 표 수, 같으면 신뢰도 합
+    support = votes[text][0]
+    if not valid:
+        status = PLATE_BAD_FORMAT_STATUS
+    else:
+        best_conf = max(r["conf"] for r in valid if r["text"] == text)
+        status = "확정" if ((support >= 2 and support / float(len(valid)) >= 0.6)
+                          or (len(valid) == 1 and best_conf >= 0.9)) else "불확실"
+    return {"text": text, "status": status, "support": support, "valid_reads": len(valid), "reads": len(reads),
+            "rule_reads": sum(1 for r in reads if r["source"] == "rule"),
+            "candidates": sorted(((t, v[0]) for t, v in votes.items()), key=lambda kv: -kv[1])[:5]}
+
+
 class PlateRecognizer:
     """번호판 검출(plate.dxnn, 사진 번호판 가리기와 같은 엔진), 펴기(PlateFlattener), OCR(SVTR_LCNet CTC, CPU ONNX).
     OCR 모델은 편 번호판으로 학습한 것이라 읽기 전에 폅니다(못 편 장만 크롭 그대로, _plr_on_fullres).
@@ -8508,9 +10317,122 @@ def video_speed_check(boxes, shape, event_pts, radar_kmh, rc=None):
 PLR_MAX_FRAMES = 60        # 번호판을 찾아볼 원본 프레임 수 상한(번호판이 없는 이벤트가 오래 걸리지 않게)
 PLR_ENOUGH_PLATES = 8      # 화면 끝에 닿지 않은 번호판이 이만큼 모이면 더 먼 장은 찾지 않음
 PLR_SKIP_STEP = 3          # 번호판이 처음 나올 때까지는 이 장수마다 1장만 봄(번호판이 화면 밖으로 나간 끝부분을 빨리 지나감)
+PLR_OCR_TOP_K = 5          # OCR할 장수(가까운 순)
 PLR_RETRY_BAD_READS = 2    # 읽은 장 중 번호판 형식에 맞지 않게 읽힌 장이 이만큼 이상이면 더 먼 장을 다시 찾음
 PLR_RETRY_MORE_PLATES = 8  # 다시 찾을 때 더 모을 번호판 수(화면 끝에 닿지 않은 것)
+PLR_SHARP_MIN_FRAC = 0.35  # 가장 또렷한 번호판 선명도의 이 비율보다 흐린 장은 뺌
+PLR_EDGE_FRAC = 0.005      # 번호판이 원본 화면 끝에서 가로의 이 비율 안에 닿으면 잘린 것으로 봄
 PLR_REATTACH_MIN_AREA_FRAC = 0.5  # 놓친 뒤 다시 붙을 박스는 이미 따라가던 가장 큰 박스의 이 비율 이상이어야 함
+PLR_RADAR_NEAR_PLATES = 12.0  # 차 박스 없는 프레임: 레이더 점에서 번호판 크기(max(폭, 높이×3))의 이 배수 안 번호판만 그 차로 봄
+PLR_RADAR_MAX_DT = 0.25    # 그 프레임 시각과 이 안(초)의 레이더 점만 씀
+
+
+def box_area(box):
+    """박스 [x1, y1, x2, y2, ...] 넓이(px²)."""
+    return max(0.0, float(box[2]) - float(box[0])) * max(0.0, float(box[3]) - float(box[1]))
+
+
+PLR_TILE_PX = 800          # 번호판 찾기 조각 크기(px). 640 입력에서 번호판이 잘 찾히는 크기(100px 이상)가 되게
+PLR_TILE_STRIDE = 600      # 조각 간격(겹침 200px: 폭 200px 이하 번호판은 한 조각에 온전히 들어감)
+
+
+def _box_iou(a, b):
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0])); iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def tile_origins(length, tile=PLR_TILE_PX, stride=PLR_TILE_STRIDE):
+    """길이 length를 덮는 조각 시작점들(마지막 조각은 끝에 맞춤)."""
+    if length <= tile:
+        return [0]
+    starts = list(range(0, length - tile, stride))
+    return starts + [length - tile]
+
+
+def detect_plate_tiled(detect, crop, tile=PLR_TILE_PX, stride=PLR_TILE_STRIDE, edge=4, iou=0.5):
+    """crop 전체와 tile px 조각들에서 번호판을 찾아 합칩니다(crop 좌표). detect(img) -> (dets [x1,y1,x2,y2,score,...], ms).
+    조각 안쪽 경계(crop 끝이 아닌 곳)에서 edge px 안에 닿은 상자는 조각에 잘린 번호판이라 버립니다.
+    반환 (dets 배열, 걸린 ms 합)."""
+    h, w = crop.shape[:2]
+    found, total_ms = [], 0.0
+    dets, ms = detect(crop)
+    total_ms += ms
+    found += [list(map(float, d[:5])) for d in dets]
+    if max(w, h) > tile * 1.15:
+        for y0 in tile_origins(h, tile, stride):
+            for x0 in tile_origins(w, tile, stride):
+                x1e, y1e = min(w, x0 + tile), min(h, y0 + tile)
+                dets, ms = detect(crop[y0:y1e, x0:x1e])
+                total_ms += ms
+                for d in dets:
+                    bx1, by1, bx2, by2, sc = (float(v) for v in d[:5])
+                    if ((x0 > 0 and bx1 <= edge) or (y0 > 0 and by1 <= edge)
+                            or (x1e < w and bx2 >= (x1e - x0) - edge) or (y1e < h and by2 >= (y1e - y0) - edge)):
+                        continue
+                    found.append([bx1 + x0, by1 + y0, bx2 + x0, by2 + y0, sc])
+    found.sort(key=lambda d: -d[4])
+    keep = []
+    for d in found:
+        if all(_box_iou(d, k) < iou for k in keep):
+            keep.append(d)
+    return np.array(keep, dtype=float).reshape(-1, 5), total_ms
+
+
+def plate_sharpness(plate):
+    """번호판 크롭 선명도: 가로 160px로 맞춘 회색조의 라플라시안 분산(클수록 또렷)."""
+    if plate is None or not plate.size:
+        return 0.0
+    gray = cv2.cvtColor(plate, cv2.COLOR_BGR2GRAY) if plate.ndim == 3 else plate
+    gray = cv2.resize(gray, (160, max(1, int(round(160.0 * gray.shape[0] / max(1, gray.shape[1]))))))
+    return float(cv2.Laplacian(gray, cv2.CV_64F).var())
+
+
+def plate_touches_edge(box_full, full_shape, frac=PLR_EDGE_FRAC):
+    """번호판 상자(원본 px)가 원본 화면 끝에 닿았는지(잘렸을 수 있음)."""
+    h, w = float(full_shape[0]), float(full_shape[1])
+    e = frac * w
+    x1, y1, x2, y2 = (float(v) for v in box_full[:4])
+    return x1 <= e or y1 <= e or x2 >= w - e or y2 >= h - e
+
+
+PLR_PLATE_MIN_WIDTH_FRAC = 0.6  # 가장 큰 번호판 폭의 이 비율보다 작으면 OCR하지 않습니다(pick_plates_for_ocr).
+
+
+def pick_plates_for_ocr(cands, k=PLR_OCR_TOP_K):
+    """cands: [{"key", "width", "edge", "sharp"}](key는 프레임 순서) → OCR할 key 목록(최신 순).
+    화면 끝에 닿지 않은 번호판만(모두 닿았으면 전부), 그중 가장 또렷한 것의 PLR_SHARP_MIN_FRAC보다 흐린 것과
+    가장 큰 번호판 폭의 PLR_PLATE_MIN_WIDTH_FRAC보다 작은 것(차가 나간 뒤 뒤차 번호판)은 빼고 최신 k장.
+    상자 크기 순으로 고르면 상자가 실제보다 크게 잡힌 먼 장이 끼어듭니다."""
+    pool = [c for c in cands if not c["edge"]] or list(cands)
+    if not pool:
+        return []
+    top = max(c["sharp"] for c in pool)
+    pool = [c for c in pool if c["sharp"] >= PLR_SHARP_MIN_FRAC * top] or pool
+    widest = max(c["width"] for c in pool)
+    pool = [c for c in pool if c["width"] >= PLR_PLATE_MIN_WIDTH_FRAC * widest] or pool
+    return [c["key"] for c in sorted(pool, key=lambda c: -c["key"])[:k]]
+
+
+def roi_search_box(cam, inference_shape):
+    """번호판을 찾을 ROI(단속 차로) 영역(추론 프레임 px, 아래는 화면 바닥까지). ROI가 없으면 None."""
+    roi = getattr(cam, "roi_poly", None)
+    if roi is None or len(roi) < 3 or not inference_shape:
+        return None
+    xs, ys = [float(q[0]) for q in roi], [float(q[1]) for q in roi]
+    return [int(min(xs)), int(min(ys)), int(max(xs)), int(inference_shape[0]) - 1]
+
+
+def tail_search_box(box, inference_shape, grow=0.25):
+    """따라가기가 끝난 뒤(차가 더 다가와 박스가 커지고 내려옴) 번호판을 찾을 영역(추론 프레임 px):
+    마지막 박스를 양옆으로 grow만큼 넓히고 아래는 화면 바닥까지."""
+    x1, y1, x2, y2 = (float(v) for v in box[:4])
+    h, w = float(inference_shape[0]), float(inference_shape[1])
+    bw = x2 - x1
+    return [max(0.0, x1 - grow * bw), y1, min(w - 1, x2 + grow * bw), h - 1]
+
+
 def write_api_scene(out_dir, full, inference_shape, plate_boxes, vehicle_box):
     """관제로 보낼 과속 사진(api_scene.jpg): 증거 사진과 같은 원본 프레임을 관제 사진 크기(추론 프레임)로 줄인 것.
     번호판(plate_boxes, 원본 좌표)은 event_config.speeding.blur_plate가 true일 때만 모자이크(apply_plate_blur와 같은
@@ -8885,6 +10807,22 @@ def mark_unsent_speeding(event_id, kind):
 NO_VEHICLE_STATUS = {"ghost": "확인 필요", "excluded": "과속 대상 아님"}   # 번호판 결과 자리에 넣는 상태(안 보낸 까닭)
 NO_VEHICLE_LOG_TAG = {"ghost": "[GHOST]", "excluded": "[EXCLUDED]"}
 PLATE_SKIPPED_STATUS = "번호판 찾지 않음"                                # 번호판을 찾지 않은 과속의 번호판 상태(speeding_plate_skipped)
+GHOST_MIN_BOX_FRAMES = 5            # 판정 구간 동안 그 레이더 점에 차량 박스가 이만큼(프레임) 이상 붙어야 차가 있었던 것.
+                                    # 다른 점과 한 박스에 이만큼 함께 걸렸는지도 이 값으로 봅니다(no_vehicle_kind)
+GHOST_FASTER_KMH = 5.0              # 같은 박스의 가장 느린 점보다 이만큼(km/h) 넘게 빠른 점이면 안 보냄(같은 차의 다른 점은 속도가 같음)
+GHOST_RANGE_RATIO = 1.3             # 레이더 점 거리가 붙은 박스의 지면 거리의 이 배수를 넘으면 안 보냄
+                                    # (11/20~23 현장 기록: 진짜 차 94건 1.02~1.17, 허상 1.63)
+HEAD_RANGE_RATIO = 1.5              # 컨테이너 상자에 붙은 점: 옆 트럭 헤드 박스의 지면 거리의 이 배수까지는 그 트럭의 점으로 봄
+                                    # (head_box_ratio. 12/8~17 현장 41건 재생: 진짜 4건 1.12~1.34, 허상 0.49~0.58·2.0~2.07)
+GHOST_SAME_DIR_DEG = 5.0            # 레이더에서 본 방위 차가 이 안(도)이면 같은 방향. 같은 방향으로 더 가까운 곳(거리
+                                    # GHOST_RANGE_RATIO배 초과 차이)에 GHOST_FASTER_KMH 넘게 느린 점이 GHOST_MIN_BOX_FRAMES
+                                    # 프레임 이상 있었으면 허상(안 보냄). 11/20~26 현장 기록: 보낸 121건 중 알려진 허상 2건만
+                                    # 18~22프레임이고 나머지는 0프레임
+GHOST_SLOW_APPROACH_KMH = 10.0      # 허상을 가를 때 '진짜 차'로 치는 느린 점: 거리 변화로 잰 다가오는 속도가 이 값(km/h) 이상.
+                                    # 거의 멈춘 점(도로 위 잡음)·멀어지는 점은 기준에서 뺍니다(11/30: 5km/h로 떠 있던 점 때문에
+                                    # 트럭을 추월하던 승합차의 진짜 과속이 허상으로 걸러짐). 허상은 진짜 차의 약 2배 속도라,
+                                    # 과속 기준을 넘는 허상을 만드는 진짜 차는 17km/h 이상입니다(11/16 녹화: 14~28km/h)
+GHOST_APPROACH_SEC = 1.0            # 다가오는 속도를 재는 구간(초). 기록이 이 절반도 안 되면 아직 모르는 것으로 보고 기준에서 뺍니다
 
 
 def plates_at_radar_point(result):
@@ -8930,6 +10868,25 @@ def speeding_plate_skipped(meta):
     if evidence.get("vehicle_box") is not False:
         return False
     return speeding_box_excluded(evidence)
+
+
+def speeding_point_nearer_ghost(evidence):
+    """과속을 낸 레이더 점이, 같은 방향으로 더 가까운 곳의 점보다 GHOST_FASTER_KMH 넘게 빨랐는지(GHOST_MIN_BOX_FRAMES 프레임
+    이상). 그러면 그 느린 점이 진짜 차이고 이 점은 그 차의 허상입니다."""
+    return int(evidence.get("nearer_slower_frames") or 0) >= GHOST_MIN_BOX_FRAMES
+
+
+def speeding_point_far(evidence):
+    """과속을 낸 레이더 점이 붙은 박스보다 GHOST_RANGE_RATIO배 넘게 멀리 찍혔는지(GHOST_MIN_BOX_FRAMES 프레임 이상)."""
+    return (int(evidence.get("box_range_frames") or 0) >= GHOST_MIN_BOX_FRAMES
+            and float(evidence.get("box_range_ratio") or 0.0) > GHOST_RANGE_RATIO)
+
+
+def speeding_box_excluded(evidence):
+    """차량 상자가 없다고 판정한 뒤 번호판과 무관하게 제외하는 공통 조건입니다."""
+    beside = int(evidence.get("shared_box_frames") or 0) >= GHOST_MIN_BOX_FRAMES
+    return bool(evidence.get("excluded_class") or beside or speeding_point_far(evidence)
+                or speeding_point_nearer_ghost(evidence))
 
 
 def speeding_in_off_hours(meta):
@@ -9044,6 +11001,113 @@ def run_plr_on_fullres(out_dir, meta):
                     make_unsent_evidence_image(out_dir, meta, result, NO_VEHICLE_EVENTS.get(event_id), reason)
                 except Exception as e:
                     logger.warning(f"[PLR] 안 보낸 과속 증거 사진 생성 실패 event_id={event_id}: {e}")
+
+
+def radar_point_at(radar_path, pts, frame_shape, max_dt=PLR_RADAR_MAX_DT):
+    """그 프레임 시각(max_dt 안) 레이더 점의 화면 투영 (u, v)(추론 프레임 px).
+    그 시각 점이 없거나 점이 화면에서 많이 벗어나면(가로 -15~115%, 세로 0~130% 밖) False(이 프레임은 찾지 않음),
+    경로에 투영이 아예 없으면 None(거르지 않음)."""
+    seen = [q for q in radar_path or [] if len(q) >= 5 and q[3] is not None and q[4] is not None]
+    if pts is None or not seen or frame_shape is None:
+        return None
+    first = min(float(q[0]) for q in seen)
+    if float(pts) < first - max_dt:
+        # 레이더 기록 시작 전 프레임: 처음 1초 경로를 직선으로 뒤로 이어 위치를 추정합니다.
+        head = [q for q in seen if float(q[0]) <= first + 1.0]
+        ts = [float(q[0]) - first for q in head]
+        if len(head) < 3 or max(ts) - min(ts) < 0.3:
+            return False
+        u = float(np.polyval(np.polyfit(ts, [float(q[3]) for q in head], 1), float(pts) - first))
+        v = float(np.polyval(np.polyfit(ts, [float(q[4]) for q in head], 1), float(pts) - first))
+    else:
+        q = min(seen, key=lambda r: abs(float(r[0]) - float(pts)))
+        if abs(float(q[0]) - float(pts)) > max_dt:
+            return False
+        u, v = float(q[3]), float(q[4])
+    h, w = float(frame_shape[0]), float(frame_shape[1])
+    if not (-0.15 * w <= u <= 1.15 * w and 0.0 <= v <= 1.3 * h):
+        return False
+    return u, v
+
+
+PLR_PLATE_ZONE_MIN_Y = 0.6  # 앞번호판은 차 아래쪽에 붙습니다. 번호판 가운데가 박스 높이의 이 비율보다 아래여야 그 차 번호판으로 봅니다.
+
+
+def vehicle_plate_zone(box, x_from=None):
+    """그 차 번호판이 있을 곳 (왼쪽, 오른쪽, 위쪽 한계)(추론 프레임 px). x_from: 가로 범위를 따로 쓸 영역(따라가기 끝난 뒤)."""
+    x1, y1, x2, y2 = (float(v) for v in box[:4])
+    xs = x_from if x_from is not None else box
+    return float(xs[0]), float(xs[2]), y1 + PLR_PLATE_ZONE_MIN_Y * (y2 - y1)
+
+
+def plate_in_zone(box, zone):
+    """번호판 상자(추론 프레임 px) 가운데가 zone 안인지."""
+    cx, cy = (float(box[0]) + float(box[2])) / 2.0, (float(box[1]) + float(box[3])) / 2.0
+    return zone[0] <= cx <= zone[1] and cy >= zone[2]
+
+
+def plate_near_radar(box, point, k=PLR_RADAR_NEAR_PLATES):
+    """번호판 상자(추론 프레임 px) 가운데가 레이더 점(point)에서 번호판 크기 max(폭, 높이×3)의 k배 안인지.
+    큰 트럭은 레이더 점이 컨테이너 쪽에 찍혀 번호판과 꽤 떨어지지만, 다른 차 번호판은 그보다 훨씬 멀리 있습니다."""
+    x1, y1, x2, y2 = (float(c) for c in box[:4])
+    size = max(x2 - x1, 3.0 * (y2 - y1), 1.0)
+    return math.hypot((x1 + x2) / 2.0 - point[0], (y1 + y2) / 2.0 - point[1]) <= k * size
+
+
+PLR_AWAY_NEAR_PLATES = 3.0    # 번호판이 멀어지는 레이더 물체 점에서 번호판 크기(max(폭, 높이×3))의 이 배수 안이고
+PLR_AWAY_CLOSER_RATIO = 3.0   # 단속 대상 차의 레이더 점보다 이 배수 이상 가까우면 멀어지는 차 번호판으로 봄
+
+
+def plate_on_receding(box, away_points, own_point, k=PLR_AWAY_NEAR_PLATES, ratio=PLR_AWAY_CLOSER_RATIO):
+    """번호판 상자(추론 프레임 px)가 레이더에서 멀어지는 물체 자리에 있는지(다가오는 차만 단속하므로 그 번호판은 다른 차 것).
+    가운데가 멀어지는 물체 점(away_points [(u, v), ...]) 중 가장 가까운 것에서 번호판 크기의 k배 안이고, 단속 대상 차의
+    레이더 점(own_point (u, v), 그 시각 점이 없으면 None)보다 ratio배 이상 가까우면 True.
+    같은 트럭을 레이더가 둘로 잡아 한쪽이 멀어지는 것으로 보일 때는 자기 점도 가까워 걸리지 않습니다."""
+    x1, y1, x2, y2 = (float(c) for c in box[:4])
+    size = max(x2 - x1, 3.0 * (y2 - y1), 1.0)
+    cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+    d_away = min((math.hypot(cx - u, cy - v) for u, v in away_points), default=None)
+    if d_away is None or d_away > k * size:
+        return False
+    d_own = math.hypot(cx - own_point[0], cy - own_point[1]) if own_point is not None else float("inf")
+    return ratio * d_away <= d_own
+
+
+PLR_AWAY_UP_HEIGHTS = 0.3     # 고른 번호로 읽힌 장들에서 번호판이 화면 위로 번호판 높이의 이 배수 넘게 올라가면 멀어지는 차
+PLATE_AWAY_STATUS = "멀어지는 차"
+
+
+def plate_vertical_drift(rows, text):
+    """같은 번호판(text)으로 읽힌 장들에서 번호판 가운데가 시간에 따라 세로로 움직인 양(번호판 높이의 배수, +는 화면 아래로).
+    차로를 내려다보는 카메라에서 다가오는 차의 번호판은 아래로 내려가고 멀어지는 차는 위로 올라갑니다.
+    같은 번호판 = 읽힌 번호가 같거나 뒤 숫자 4자리가 같은 장(지역·용도 글자는 장마다 다르게 읽히기 쉬움).
+    그런 장이 3장 미만이거나 0.1초 미만이면(판단할 수 없음) None."""
+    def tail(t):
+        m = re.search(r"(\d{4})$", t or "")
+        return m.group(1) if m else None
+    pts = []
+    for r in rows:
+        pl = r.get("plate") or {}
+        if not text or r.get("pts") is None:
+            continue
+        reads = [plate_read_text(o)[0] for o in (pl.get("ocr") or {}).values()]
+        if any(t == text or (tail(text) and tail(t) == tail(text)) for t in reads):
+            box = pl["box_full"]
+            pts.append((float(r["pts"]), (float(box[1]) + float(box[3])) / 2.0, max(1.0, float(box[3]) - float(box[1]))))
+    pts.sort()
+    if len(pts) < 3 or pts[-1][0] - pts[0][0] < 0.1:
+        return None
+    slope = float(np.polyfit([p[0] for p in pts], [p[1] for p in pts], 1)[0])
+    return slope * (pts[-1][0] - pts[0][0]) / float(np.mean([p[2] for p in pts]))
+
+
+def drop_receding_plate(final, rows):
+    """고른 번호(final)가 멀어지는 차 번호판이면(plate_vertical_drift가 PLR_AWAY_UP_HEIGHTS 넘게 위로) 번호를 비웁니다.
+    상태는 PLATE_AWAY_STATUS, 읽힌 번호는 away_text에 남깁니다. 다가오는 차만 단속하므로 관제로 보내지 않습니다."""
+    drift = plate_vertical_drift(rows, final.get("text"))
+    if drift is None or drift > -PLR_AWAY_UP_HEIGHTS:
+        return final
+    return dict(final, text="", status=PLATE_AWAY_STATUS, away_text=final["text"], away_drift=round(drift, 2))
 
 
 PLATE_NO_BOX_STATUS = "차량 상자 없음"
@@ -10491,6 +12555,26 @@ class SpeedFrameReader(PacketFrameReader):
     """과속은 모든 프레임의 시각을 레이더와 맞추고, 예비 수신 중 1분마다 직접 연결을 확인합니다."""
     _SPEED_READER = True
     _OPENCV_PTS = True
+
+
+class FramePacer:
+    """AI 처리 간격 맞추기(초당 target_fps번 이하, CameraWorker).
+
+    직전 처리 뒤 1/target_fps초가 안 돼 도착한 프레임을 버리면, 도착 간격이 조금만 흔들려도 10장 중 3~4장이
+    버려집니다. 그래서 버리지 않고 처리할 시각까지 기다렸다가 그때의 최신 프레임을 처리합니다.
+    늦게 온 만큼은 다음 한 번에서만 당겨 써서 평균은 target_fps를 넘지 않습니다."""
+
+    def __init__(self):
+        self.next_due = None
+
+    def delay(self, now):
+        """지금 처리하려면 기다려야 할 초(0이면 바로 처리)."""
+        return 0.0 if self.next_due is None else max(0.0, self.next_due - now)
+
+    def processed(self, now, interval):
+        """처리를 시작했다고 기록합니다. 다음 처리 시각 = max(예정 시각, 지금 - 간격) + 간격."""
+        start = now if self.next_due is None else max(self.next_due, now - interval)
+        self.next_due = start + interval
 
 
 class Camera:
