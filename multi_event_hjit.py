@@ -4041,6 +4041,22 @@ def box_range_ratio(ev, range_votes, offset):
     return (len(vals), vals[len(vals) // 2]) if vals else (0, None)
 
 
+def head_box_ratio(ev, head_votes, offset):
+    """판정 구간(vote_event_track과 같은 구간) 동안, 컨테이너 등 대상이 아닌 상자에 붙은 이 레이더 점 바로 옆에 있던
+    차량 박스(트럭 헤드)와의 '점 거리 ÷ 그 박스의 지면 거리' → (프레임 수, 중앙값, 가장 자주 나온 그 박스 tid).
+    컨테이너를 실은 트럭의 진짜 점은 헤드 바로 옆 바닥에 찍혀 1에 가깝고(12/8~10 현장 4건 1.07~1.18), 허상은 같은 차보다
+    멀리(1.98~2.51) 또는 다른 가까운 차 옆에(0.47~0.89) 찍힙니다.
+    head_votes: 프레임마다 적어 둔 [(카메라 시각, 레이더 id, 차량 박스 tid, 거리 비율), ...](Camera.assoc_head).
+    기록이 없으면 (0, None, None)."""
+    t0 = float(ev['window_arrival'][0]) + offset - 0.5
+    t1 = float(ev['decision_arrival']) + offset + 0.2
+    rows = [v for v in list(head_votes or []) if v[1] == ev['radar_id'] and t0 <= v[0] <= t1]
+    if not rows:
+        return 0, None, None
+    vals, tids = sorted(v[3] for v in rows), [v[2] for v in rows]
+    return len(rows), vals[len(vals) // 2], max(set(tids), key=tids.count)
+
+
 def radar_approach_kmh(hist, rows, t):
     """레이더 점마다 거리 변화로 잰 다가오는 속도(km/h, 멀어지면 음수) → {레이더 id: 속도 또는 None}.
     hist: {레이더 id: deque[(레이더 프레임 도착 시각, 거리 m)]}(Camera.radar_range_hist, 여기서 갱신). 최근 GHOST_APPROACH_SEC초의
@@ -4342,6 +4358,20 @@ class SpeedingDetector(BaseEventDetector):
                             f"가까운 R{nearer_id}({nearer_kmh:.1f}km/h)보다 {nearer_faster:.1f}km/h 빨라({nearer_frames}프레임) "
                             f"그 차의 허상으로 봅니다.")
                 assoc_tid, has_vehicle = None, False
+            head_frames, head_ratio, head_tid = head_box_ratio(ev, kwargs.get('radar_head_votes'), offset)
+            head_rescued = False
+            if (excluded_class == SPEEDING_CLASS_NAMES[ID_CONTAINER] and head_frames >= GHOST_MIN_BOX_FRAMES
+                    and 1.0 / GHOST_RANGE_RATIO <= head_ratio <= HEAD_RANGE_RATIO
+                    and nearer_frames < GHOST_MIN_BOX_FRAMES
+                    and not (shared_frames >= GHOST_MIN_BOX_FRAMES and (shared_faster or 0.0) > GHOST_FASTER_KMH)):
+                # 컨테이너 상자에 붙은 점이지만 바로 옆에 트럭 헤드 박스가 있었고, 점의 거리가 그 헤드의 지면 거리와 맞으며
+                # (허상은 훨씬 멀리 찍힘), 더 가까운 느린 점(허상의 진짜 점)도 없었습니다. 컨테이너를 실은 그 트럭의 과속입니다
+                # (12/8~10 현장: 점이 헤드 상자 오른쪽으로 10~40px 벗어나 실린 컨테이너 상자에 붙어 진짜 과속 4건이 빠짐).
+                logger.info(f"[RADAR SPEEDING] R{ev['radar_id']} seq={ev['seq']} {ev['median_kmh']:.1f}km/h는 {excluded_class} "
+                            f"상자에 붙었지만 옆 차량 박스(tid {head_tid})와 거리가 맞아({head_ratio:.2f}배, {head_frames}프레임) "
+                            f"그 차의 과속으로 봅니다.")
+                excluded_class, has_vehicle, head_rescued = None, True, True
+                assoc_tid = head_tid if head_tid in live and track_map.get(head_tid) in TARGET_VEHICLES else None
             if project is not None and not has_vehicle:
                 # 관제로 안 가는 과속(차량 상자 없음·대상 아닌 물체): 이 점의 재검출로 보고 뺐던 트랙을 다시 판정하게 합니다.
                 judge.release(ev['seq'])
@@ -4426,6 +4456,11 @@ class SpeedingDetector(BaseEventDetector):
                     'vehicle_box': None if project is None else has_vehicle,
                     # 레이더 점이 과속 대상이 아닌 물체에 붙었으면 그 이름(container·reachstacker)과 붙은 프레임 수
                     'excluded_class': excluded_class, 'excluded_box_frames': other_frames,
+                    # 대상이 아닌 상자에 붙은 점 바로 옆에 차량 박스(트럭 헤드)가 있던 프레임 수, 점 거리 ÷ 그 박스의 지면 거리
+                    # (중앙값), 그래서 그 트럭의 과속으로 봤는지(head_box_ratio)
+                    'head_box_frames': head_frames,
+                    'head_box_ratio': round(head_ratio, 2) if head_ratio is not None else None,
+                    'head_rescued': head_rescued,
                     # 판정 구간 동안 이 레이더 점이 다른 레이더 점과 한 박스에 함께 걸린 프레임 수, 그 박스가 과속 대상 차량인지,
                     # 그 박스의 가장 느린 점보다 빨랐던 정도(km/h 중앙값). GHOST_MIN_BOX_FRAMES 프레임 이상 GHOST_FASTER_KMH
                     # 넘게 빨랐으면 박스가 붙었어도 안 보냅니다(vehicle_box False, excluded: no_vehicle_kind)
@@ -10485,6 +10520,8 @@ GHOST_MIN_BOX_FRAMES = 5            # 판정 구간 동안 그 레이더 점에 
 GHOST_FASTER_KMH = 5.0              # 같은 박스의 가장 느린 점보다 이만큼(km/h) 넘게 빠른 점이면 안 보냄(같은 차의 다른 점은 속도가 같음)
 GHOST_RANGE_RATIO = 1.3             # 레이더 점 거리가 붙은 박스의 지면 거리의 이 배수를 넘으면 안 보냄
                                     # (11/20~23 현장 기록: 진짜 차 94건 1.02~1.17, 허상 1.63)
+HEAD_RANGE_RATIO = 1.5              # 컨테이너 상자에 붙은 점: 옆 트럭 헤드 박스의 지면 거리의 이 배수까지는 그 트럭의 점으로 봄
+                                    # (head_box_ratio. 12/8~17 현장 41건 재생: 진짜 4건 1.12~1.34, 허상 0.49~0.58·2.0~2.07)
 GHOST_SAME_DIR_DEG = 5.0            # 레이더에서 본 방위 차가 이 안(도)이면 같은 방향. 같은 방향으로 더 가까운 곳(거리
                                     # GHOST_RANGE_RATIO배 초과 차이)에 GHOST_FASTER_KMH 넘게 느린 점이 GHOST_MIN_BOX_FRAMES
                                     # 프레임 이상 있었으면 허상(안 보냄). 11/20~26 현장 기록: 보낸 121건 중 알려진 허상 2건만
@@ -12164,6 +12201,9 @@ class Camera:
         # 과속: (카메라 시각, 레이더 id, 같은 방향으로 더 가까운 가장 느린 점보다 빠른 정도 km/h, 그 점 id, 그 점 속도).
         # 허상 거르기(nearer_slower_frames)
         self.assoc_nearer = deque(maxlen=4000)
+        # 과속: (카메라 시각, 레이더 id, 옆 차량 박스 tid, 레이더 점 거리 ÷ 그 박스의 지면 거리). 컨테이너 상자에 붙은 점이
+        # 그 컨테이너를 실은 트럭의 점인지 가름(head_box_ratio)
+        self.assoc_head = deque(maxlen=4000)
         self.radar_range_hist = {}                 # 과속: 레이더 id -> deque[(레이더 도착 시각, 거리 m)] 다가오는 속도(radar_approach_kmh)
         self.track_boxes = {}                      # 과속: tid -> deque[[pts, 박스]] 번호판 촬영 시점 고르기용
         self.plr_follow = {}                       # 과속: event_id -> 판정 후 차량 박스를 따라가며 원본 추출 대기
@@ -12626,6 +12666,19 @@ class Camera:
                     if box_range:
                         self.assoc_range.append((camera_time, int(row['radar_id']),
                                                  math.hypot(row['x_m'], row['y_m']) / max(1.0, box_range)))
+                    if int(track_map_main[int(tid)]) in SPEEDING_EXCLUDED_CLASSES:
+                        # 대상이 아닌 상자(컨테이너)에 붙은 점: 바로 옆(gate 안) 차량 박스(그 컨테이너를 실은 트럭 헤드)와의
+                        # 거리 비율을 적습니다. 헤드 박스는 막 잡혀 아직 '움직임' 판정 전일 수 있어 전체 박스에서 찾습니다.
+                        uv = project(row['x_m'], row['y_m'])
+                        heads = [(box_point_distance(x, uv[0], uv[1]), int(x[4]), x) for x in (t_main if uv is not None else [])
+                                 if track_map_main.get(int(x[4])) in TARGET_VEHICLES and (roi is None or box_band_in_roi(x, roi))]
+                        heads = [h for h in heads if h[0] <= gate]
+                        if heads:
+                            _, head_tid, head_box = min(heads, key=lambda h: h[:2])
+                            head_range = box_ground_range(head_box, fr.shape, rc)
+                            if head_range:
+                                self.assoc_head.append((camera_time, int(row['radar_id']), head_tid,
+                                                        math.hypot(row['x_m'], row['y_m']) / max(1.0, head_range)))
                 # 한 박스에 걸린 점들(붙은 점 1개 + 옆 점들): 실제로 다가오는 점 가운데 가장 느린 점이 그 차의 속도입니다. 점마다 그보다 얼마나
                 # 빠른지 적습니다(SpeedingDetector가 판정 구간 기록으로 허상을 거름, shared_box_frames).
                 on_box = {}
@@ -12681,6 +12734,7 @@ class Camera:
             'radar_shared_votes': self.assoc_shared,
             'radar_range_votes': self.assoc_range,
             'radar_nearer_votes': self.assoc_nearer,
+            'radar_head_votes': self.assoc_head,
             'radar_log': self.radar_log,
         }
 
