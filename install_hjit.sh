@@ -44,6 +44,7 @@ APT_PACKAGES=(
     x11-xserver-utils curl git wget python3-pip
     ssh ethtool                                   # 원격 접속(openssh-server 포함), 랜카드 설정
     ffmpeg intel-media-va-driver-non-free vainfo  # 영상 변환·VAAPI(무료 빌드에는 GPU 크기 조절 커널이 없음)
+    python3-gi gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0
     gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
     gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-vaapi libgstreamer1.0-0 libgstreamer-plugins-base1.0-0
 )

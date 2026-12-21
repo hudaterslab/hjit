@@ -9104,7 +9104,7 @@ def wizard_receiver_site():
 
 class PacketRing:
     """카메라 1대의 원본 H.264/HEVC 세그먼트 링버퍼.
-    상시 디코딩과 같은 ffmpeg 프로세스가 -c copy로 쓰므로 세그먼트 PTS가 frame_meta['pts']와 프레임 단위로 같습니다."""
+    FFmpeg와 GStreamer 모두 디코딩 전의 압축 영상을 보관하고 수신 프레임과 같은 PTS로 목록을 기록합니다."""
     LIST_NAME = "list.csv"
 
     def __init__(self, cam_key, cfg):
@@ -9117,7 +9117,7 @@ class PacketRing:
         self.gen = 0
 
     def new_generation(self):
-        """ffmpeg 재시작마다 PTS가 0부터 다시 시작하므로 실행마다 디렉터리를 새로 씁니다."""
+        """재접속하면 PTS 기준이 달라지므로 연결마다 디렉터리를 새로 씁니다."""
         self.gen += 1
         self.root.mkdir(parents=True, exist_ok=True)
         self._cleanup()
@@ -9174,6 +9174,209 @@ class PacketRing:
 
 
 MPEGTS_PTS_WRAP_SEC = 2 ** 33 / 90000.0  # mpegts 시각(33비트, 90kHz)이 한 바퀴 도는 시간: 약 95443.7초(26.5시간)
+
+
+
+_GST_INIT_LOCK = threading.Lock()
+_GST = None
+
+
+def get_gst():
+    """FFmpeg 정상 수신 중에는 GStreamer를 불러오지 않습니다."""
+    global _GST
+    with _GST_INIT_LOCK:
+        if _GST is None:
+            # RTSP는 카메라에 직접 접속합니다. 일부 단말기에서 libproxy 자동 탐색 중
+            # 네이티브 모듈이 비정상 종료되므로 명시적인 GIO 설정이 없을 때만 끕니다.
+            os.environ.setdefault("GIO_USE_PROXY_RESOLVER", "dummy")
+            import gi
+            gi.require_version("Gst", "1.0")
+            from gi.repository import Gst
+            Gst.init(None)
+            _GST = Gst
+    return _GST
+
+
+def gst_decoder(codec, use_hw):
+    """카메라와 원본 파일에 같은 디코더를 씁니다. GPU가 안 되면 독립적인 CPU 디코더부터 찾습니다."""
+    Gst = get_gst()
+    if codec not in ("h264", "h265"):
+        raise ValueError(f"지원하지 않는 영상 코덱: {codec}")
+    if use_hw:
+        choices = [f"va{codec}dec", f"vaapi{codec}dec"]
+    else:
+        choices = ["libde265dec" if codec == "h265" else "openh264dec", f"avdec_{codec}"]
+    return next((name for name in choices if Gst.ElementFactory.find(name)), None)
+
+
+class GstPacketStream:
+    """RTSP의 영상 트랙 하나를 원본 보관과 추론으로 나눕니다. FFmpeg와 ffprobe를 실행하지 않습니다."""
+
+    def __init__(self, reader, use_hw):
+        self.reader = reader
+        self.use_hw = use_hw
+        self.mode = "gstreamer_vaapi_pipe" if use_hw else "gstreamer_cpu_pipe"
+        self.sink = self.parser = self.error = None
+        self.codec = self.decoder = None
+        self.ring_dir = None
+        self.starts = {}
+        self.closed = deque(maxlen=reader.packet_ring.wrap - 1 if reader.packet_ring else 1)
+        self.last_pts = None
+
+    def _location(self, mux, number, sample):
+        # 첫 압축 프레임의 PTS가 디코더와 같은 기준입니다. TS 먹서의 시각 오프셋은 쓰지 않습니다.
+        Gst = get_gst()
+        path = self.ring_dir / f"gst_{self.codec}_{number:09d}.ts"
+        buf = sample.get_buffer()
+        if buf.pts == Gst.CLOCK_TIME_NONE:
+            self.error = "원본 세그먼트의 시작 PTS가 없습니다."
+        else:
+            self.starts[path.name] = buf.pts / Gst.SECOND
+        return str(path)
+
+    def _closed_segment(self, message):
+        Gst = get_gst()
+        name = Path(message.get_string("location")).name
+        start = self.starts.pop(name)
+        end = message.get_value("running-time") / Gst.SECOND
+        if self.closed:
+            last, prev, _ = self.closed[-1]
+            if start <= prev:
+                raise ValueError("GStreamer 원본 구간의 PTS가 역행했습니다.")
+            self.closed[-1] = (last, prev, start)
+        self.closed.append((name, start, max(end, start)))
+        tmp = self.ring_dir / ".list.tmp"
+        tmp.write_text("".join(f"{n},{t0:.9f},{t1:.9f}\n" for n, t0, t1 in self.closed), encoding="utf-8")
+        tmp.replace(self.ring_dir / PacketRing.LIST_NAME)
+
+    def _on_pad(self, src, pad, pipeline):
+        """rtspsrc가 알려준 RTP 형식을 사용합니다. 주소는 파이프라인 문자열에 넣지 않습니다."""
+        Gst = get_gst()
+        try:
+            caps = pad.get_current_caps().get_structure(0)
+            if self.codec or caps.get_string("media") != "video":
+                return
+            self.codec = (caps.get_string("encoding-name") or "").lower()
+            self.decoder = gst_decoder(self.codec, self.use_hw)
+            if not self.decoder:
+                raise RuntimeError(f"{self.mode} {self.codec} 디코더가 없습니다.")
+            # PTS를 새로 매기는 videorate 대신 표시용 결과에서만 장수를 제한합니다.
+            # 원본은 키프레임부터 독립적으로 풀 수 있도록 매 IDR에 파라미터 세트를 넣습니다.
+            # H.264는 RTP 송신기가 슬라이스마다 SPS/PPS를 반복해도 한 프레임으로 묶어서 파서에 넘깁니다.
+            caps_filter = "video/x-h264,stream-format=avc,alignment=au ! " if self.codec == "h264" else ""
+            desc = (f"rtp{self.codec}depay name=depay ! {caps_filter}{self.codec}parse name=parser config-interval=-1 "
+                    f"! video/x-{self.codec},stream-format=byte-stream,alignment=au ! tee name=t "
+                    f"t. ! queue ! {self.decoder} ! videoscale "
+                    f"! video/x-raw,width=(int)[1,{int(self.reader.source_max_width)}],pixel-aspect-ratio=1/1 "
+                    "! videoconvert ! video/x-raw,format=BGR "
+                    "! appsink name=frames sync=false max-buffers=2 drop=true wait-on-eos=false ")
+            if self.ring_dir:
+                desc += (f"t. ! queue ! splitmuxsink name=ring muxer=mpegtsmux max-size-time={Gst.SECOND} "
+                         f"max-size-bytes=0 max-files={self.reader.packet_ring.wrap} async-finalize=false")
+            branch = Gst.parse_bin_from_description(desc, False)
+            branch.add_pad(Gst.GhostPad.new("sink", branch.get_by_name("depay").get_static_pad("sink")))
+            if self.ring_dir:
+                branch.get_by_name("ring").connect("format-location-full", self._location)
+            self.parser = branch.get_by_name("parser")
+            pipeline.add(branch)
+            if pad.link(branch.get_static_pad("sink")) != Gst.PadLinkReturn.OK:
+                raise RuntimeError("RTSP 영상 연결 실패")
+            if not branch.sync_state_with_parent():
+                raise RuntimeError("GStreamer 영상 분기 시작 실패")
+            self.sink = branch.get_by_name("frames")
+        except Exception as e:
+            self.error = str(e)
+
+    def _messages(self, bus, timeout=0):
+        Gst = get_gst()
+        msg = bus.timed_pop(timeout)
+        while msg:
+            if msg.type == Gst.MessageType.ERROR:
+                raise RuntimeError(msg.parse_error()[0].message)
+            if msg.type == Gst.MessageType.EOS:
+                return False
+            if msg.type == Gst.MessageType.ELEMENT:
+                fields = msg.get_structure()
+                if fields and fields.get_name() == "splitmuxsink-fragment-closed":
+                    self._closed_segment(fields)
+            msg = bus.pop()
+        return True
+
+    def frames(self):
+        Gst = get_gst()
+        reader = self.reader
+        cfg = reader.decode_cfg
+        pipeline = Gst.Pipeline.new(None)
+        src = Gst.ElementFactory.make("rtspsrc", None)
+        if not src:
+            raise RuntimeError("GStreamer rtspsrc 플러그인이 없습니다.")
+        src.set_property("location", reader.url)
+        Gst.util_set_object_arg(src, "protocols", str(cfg["gstreamer_protocols"] or "tcp"))
+        src.set_property("latency", int(cfg["gstreamer_latency_ms"]))
+        src.set_property("tcp-timeout", 3000000)
+        src.set_property("drop-on-latency", False)
+        if reader.packet_ring:
+            self.ring_dir = reader.packet_ring.new_generation()
+        pipeline.add(src)
+        handle = src.connect("pad-added", self._on_pad, pipeline)
+        bus = pipeline.get_bus()
+        count = 0
+        started = time.monotonic()
+        deadline = started + 10.0
+        last_slot = info = None
+        try:
+            if pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+                raise RuntimeError("GStreamer 재생 시작 실패")
+            while reader.running:
+                if self.error:
+                    raise RuntimeError(self.error)
+                if not self._messages(bus, 0 if self.sink else 50 * Gst.MSECOND):
+                    raise RuntimeError("GStreamer 스트림 종료")
+                if time.monotonic() > deadline:
+                    raise TimeoutError("GStreamer 프레임 수신 시간 초과")
+                if not self.sink:
+                    continue
+                sample = self.sink.emit("try-pull-sample", 200 * Gst.MSECOND)
+                if sample is None:
+                    continue
+                buf = sample.get_buffer()
+                if buf.pts == Gst.CLOCK_TIME_NONE:
+                    continue
+                pts = buf.pts / Gst.SECOND
+                if reader.max_fps:
+                    slot = int(pts * reader.max_fps)
+                    if slot == last_slot:
+                        continue
+                    last_slot = slot
+                if info is None:
+                    caps = self.parser.get_static_pad("src").get_current_caps().get_structure(0)
+                    info = (caps.get_value("width"), caps.get_value("height"), self.codec)
+                    if not info[0] or not info[1]:
+                        raise ValueError("원본 영상 해상도를 확인할 수 없습니다.")
+                    logger.info(f"[CAM:{reader.ip}] GStreamer 독립 수신 decoder={self.decoder} codec={self.codec}")
+                raw = sample.get_caps().get_structure(0)
+                w, h = raw.get_value("width"), raw.get_value("height")
+                data = buf.extract_dup(0, buf.get_size())
+                frame = np.ndarray((h, w, 3), dtype=np.uint8, buffer=data, strides=((w * 3 + 3) & ~3, 3, 1))
+                target = reader._scaled_output_shape(*info[:2])
+                if (w, h) != target:
+                    frame = cv2.resize(frame, target, interpolation=cv2.INTER_AREA)
+                self.last_pts = pts
+                deadline = time.monotonic() + WATCHDOG_TIMEOUT
+                count += 1
+                yield frame, pts, None, self.mode, info, self.ring_dir
+        finally:
+            # 마지막 조각도 닫고 목록에 싣습니다. 고장 난 스트림을 무한정 기다리지는 않습니다.
+            try:
+                if count and self.ring_dir and pipeline.send_event(Gst.Event.new_eos()):
+                    until = time.monotonic() + 1.0
+                    while time.monotonic() < until and self._messages(bus, 50 * Gst.MSECOND):
+                        pass
+            except Exception as e:
+                logger.warning(f"[CAM:{reader.ip}] GStreamer 마지막 원본 정리 실패: {reader._short_external_output(e)}")
+            src.disconnect(handle)
+            pipeline.set_state(Gst.State.NULL)
+            logger.info(f"[CAM:{reader.ip}] {self.mode} 종료 {time.monotonic()-started:.1f}초 동안 {count}장 수신")
 
 
 class FullResExtractor:
@@ -9268,6 +9471,11 @@ class FullResExtractor:
         meta.update({"clip": clip.name, "segments": [list(e) for e in segs],
                      "covered": [segs[0][1], segs[-1][2]], "complete": complete,
                      "ring_overwrite_suspect": overwritten})
+
+        if segs[0][0].startswith("gst_"):
+            job["gst_codec"] = segs[0][0].split("_")[1]
+            job["clip_start_pts"] = segs[0][1]
+            meta["transport"] = "gstreamer"
 
         if video_only:
             # 관제 영상과 같은 전후 구간을 키프레임 단위로 보관합니다. 번호판 인식이나 업로드는 하지 않습니다.
@@ -9403,7 +9611,83 @@ class FullResExtractor:
             return 0.0
         return round((float(t0) - first) / MPEGTS_PTS_WRAP_SEC) * MPEGTS_PTS_WRAP_SEC
 
+    def _decode_gst(self, clip, job, frames_dir, use_hw):
+        """GStreamer로 원본 TS를 열어 판정 구간의 JPEG를 저장합니다. 시각은 링버퍼와 같은 PTS입니다."""
+        pipeline = None
+        frames = []
+        try:
+            Gst = get_gst()
+            codec = job["gst_codec"]
+            decoder = gst_decoder(codec, use_hw)
+            if not decoder:
+                return []
+            h, w = job["full_shape"][:2]
+            quality = int(self.cfg["jpeg_quality"])
+            # jpegenc에 제한 범위 YUV를 그대로 넘기면 검정이 회색으로 뜹니다. RGB로 변환해 명암을 보존합니다.
+            pipeline = Gst.parse_launch(
+                f"filesrc name=source ! tsdemux latency=0 ! {codec}parse name=parser ! video/x-{codec},alignment=au "
+                f"! {decoder} ! videoconvert ! video/x-raw,format=RGB,width={w},height={h} "
+                f"! jpegenc quality={quality} ! appsink name=out sync=false max-buffers=2 drop=false"
+            )
+            pipeline.get_by_name("source").set_property("location", str(clip))
+            sink, bus = pipeline.get_by_name("out"), pipeline.get_bus()
+
+            # tsdemux가 파일 안에서 PTS의 기준점을 바꿉니다. 디코더가 첫 장을 놓쳐도 그다음 장을
+            # 첫 장으로 잘못 맞추지 않도록, 디코딩 전 첫 영상 패킷에 원래 세그먼트의 시작 시각을 대응시킵니다.
+            first_pts = None
+            def remember_first(_pad, info):
+                nonlocal first_pts
+                buf = info.get_buffer()
+                if buf.pts == Gst.CLOCK_TIME_NONE:
+                    return Gst.PadProbeReturn.OK
+                first_pts = buf.pts
+                return Gst.PadProbeReturn.REMOVE
+
+            pipeline.get_by_name("parser").get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, remember_first)
+            if pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+                raise RuntimeError("디코더 시작 실패")
+            last = None
+            selected = 0
+            tick = 1.0 / 90000.0
+            while True:
+                sample = sink.emit("try-pull-sample", 10 * Gst.SECOND)
+                if sample is None:
+                    err = bus.pop_filtered(Gst.MessageType.ERROR)
+                    if err:
+                        raise RuntimeError(err.parse_error()[0].message)
+                    if sink.get_property("eos"):
+                        break
+                    raise TimeoutError("원본 디코딩 시간 초과")
+                buf = sample.get_buffer()
+                if first_pts is None or buf.pts == Gst.CLOCK_TIME_NONE or buf.pts < first_pts:
+                    raise ValueError("원본 영상 PTS를 확인할 수 없습니다")
+                pts = job["clip_start_pts"] + (buf.pts - first_pts) / Gst.SECOND
+                if last is not None and pts <= last:
+                    raise ValueError(f"원본 영상 PTS 역행 또는 중복: {last} → {pts}")
+                last = pts
+                if pts > job["t1"] + tick:
+                    break
+                if pts < job["t0"] - tick:
+                    continue
+                selected += 1
+                if (selected - 1) % job["every_n"]:
+                    continue
+                index = len(frames)
+                name = f"frame_{index:03d}.jpg"
+                (frames_dir / name).write_bytes(buf.extract_dup(0, buf.get_size()))
+                frames.append({"index": index, "file": f"frames/{name}", "pts": pts,
+                               "dt_from_event": round(pts - job["event_pts"], 4)})
+            return frames
+        except Exception as e:
+            logger.warning(f"[FULLRES] GStreamer 원본 추출 실패 event_id={job.get('event_id')} hw={use_hw}: {e}")
+            return []
+        finally:
+            if pipeline is not None:
+                pipeline.set_state(Gst.State.NULL)
+
     def _decode(self, clip, job, frames_dir, use_hw):
+        if job.get("gst_codec"):
+            return self._decode_gst(clip, job, frames_dir, use_hw)
         full_w, full_h = job["full_shape"][1], job["full_shape"][0]
         frame_size = full_w * full_h * 3 // 2
         # clip.ts(mpegts) 안의 시각은 33비트라 약 26.5시간(MPEGTS_PTS_WRAP_SEC)마다 0으로 돌아갑니다. job의 t0·t1은
@@ -11856,7 +12140,7 @@ class FrameReader:
 class PacketFrameReader(FrameReader):
     """과속과 일반 이벤트에서 함께 쓰는 원본 수신기.
     RTSP 연결 하나에서 압축 패킷은 그대로 보관하고, 추론용 화면에만 크기·초당 장수 제한을 적용합니다.
-    GStreamer로 받아도 같은 FFmpeg 디코더와 링버퍼를 써 두 출력의 PTS가 일치합니다.
+    직접 연결이 실패하면 GStreamer에서 수신·디코딩·원본 보관을 모두 처리합니다.
     """
     _SHOWINFO_RE = re.compile(r"Parsed_showinfo.*?\bn:\s*(\d+)\s+pts:\s*(-?\d+)\s+pts_time:\s*(-?[\d.]+).*?\biskey:(\d)")
     _HEVC_PARAM_SET_RE = re.compile(r"VPS \d+ does not exist|PPS id out of range|Error parsing NAL unit|Invalid data found when processing input")
@@ -11881,7 +12165,7 @@ class PacketFrameReader(FrameReader):
         self._pts_window = deque(maxlen=PTS_SMOOTH_WINDOW)
         self._pts_offset_min = None
         self._vaapi_disabled_reason = None
-        self._last_stream_info = None
+        self._last_attempt_mono = time.monotonic()
         self._connected_since = None   # 지금 연결이 첫 프레임을 받은 시각(monotonic)
         self.capture_in_progress = lambda: False
 
@@ -11907,7 +12191,7 @@ class PacketFrameReader(FrameReader):
         smoothed = sum(p + (seq - s) * interval for s, p in window) / len(window)
         return smoothed, interval
     def _pts_meta(self, pts, recv_mono):
-        """프레임 PTS·평활 PTS·간격·누적 지연과 이 프레임 원본이 든 링버퍼 디렉터리(같은 ffmpeg 실행 = 같은 PTS 기준).
+        """프레임 PTS·평활 PTS·간격·누적 지연과 이 프레임 원본이 든 링버퍼 디렉터리(같은 연결 = 같은 PTS 기준).
         _publish_frame이 잠금 안에서 부릅니다."""
         pts_smoothed, interval, pts_lag = None, None, None
         if pts is not None:
@@ -11961,46 +12245,36 @@ class PacketFrameReader(FrameReader):
         hw_device = str(self.decode_cfg["hw_device"]).strip()
         return bool(hw_device) and os.path.exists(hw_device)
     def _should_use_gstreamer_pipe(self):
-        backend = str(self.decode_cfg["backend"]).strip().lower()
-        if backend in ("opencv", "cv2", "ffmpeg_opencv"):
+        if not self.url.lower().startswith(("rtsp://", "rtsps://")):
+            return False
+        try:
+            Gst = get_gst()
+            return Gst.ElementFactory.find("rtspsrc") is not None
+        except Exception as e:
+            logger.warning(f"[CAM:{self.ip}] GStreamer 초기화 실패: {e}")
             return False
 
-        if backend not in ("auto", "gstreamer", "gst", "gst_vaapi", "ffmpeg", "ffmpeg_vaapi", "vaapi"):
-            return False
+    def _gst_frames(self):
+        hw = str(self.decode_cfg["hw_acceleration"]).lower() in ("auto", "vaapi")
+        for use_hw in ([True, False] if hw else [False]):
+            if not self.running:
+                return
+            self._last_attempt_mono = time.monotonic()
+            stream = GstPacketStream(self, use_hw)
+            try:
+                yield from stream.frames()
+                return
+            except Exception as e:
+                logger.warning(f"[CAM:{self.ip}] {stream.mode} 수신 실패: {self._short_external_output(e)}")
+                if not self.running or not use_hw or stream.codec not in ("h264", "h265") or stream.last_pts is not None:
+                    return
+                logger.info(f"[CAM:{self.ip}] GStreamer CPU 디코더로 재시도합니다.")
 
-        if not sys.platform.startswith("linux"):
-            return False
-
-        gst_launch = shutil.which("gst-launch-1.0")
-        gst_inspect = shutil.which("gst-inspect-1.0")
-        if not gst_launch or not gst_inspect:
-            return False
-
-        return self._should_use_ffmpeg_pipe()
-
-    def _gst_transport_cmd(self, codec):
-        """RTSP 압축 영상을 PTS가 포함된 MPEG-TS로 넘깁니다. 디코딩 전이므로 원본 해상도를 유지합니다."""
-        fmt = {"hevc": "h265", "h265": "h265", "h264": "h264", "avc1": "h264"}.get(codec)
-        if not fmt:
-            return None
-        protocols = str(self.decode_cfg["gstreamer_protocols"] or "tcp").strip().lower()
-        latency_ms = int(self.decode_cfg["gstreamer_latency_ms"] or 50)
-        return [
-            "gst-launch-1.0", "-q", "rtspsrc", f"location={self.url}", f"protocols={protocols}",
-            f"latency={latency_ms}", "drop-on-latency=false", "tcp-timeout=3000000",
-            "!", "application/x-rtp,media=video", "!", f"rtp{fmt}depay",
-            "!", f"{fmt}parse", "config-interval=-1", "!", f"video/x-{fmt},stream-format=byte-stream,alignment=au",
-            "!", "mpegtsmux", "alignment=7", "!", "fdsink", "fd=1", "sync=false",
-        ]
-
-    def _build_ffmpeg_cmd(self, in_w, in_h, out_w, out_h, use_vaapi, ring_dir=None, via_gst=False):
+    def _build_ffmpeg_cmd(self, in_w, in_h, out_w, out_h, use_vaapi, ring_dir=None):
         hw_device = str(self.decode_cfg["hw_device"]).strip()
         # -nostdin: 서비스가 `yes n | python3 ...`으로 실행되므로 stdin을 ffmpeg가 가져가지 않게 합니다.
         cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-nostats", "-loglevel", "info"]
-        if via_gst:
-            # 압축 스트림을 한 번만 읽어 showinfo와 -c copy가 같은 시간축을 쓰게 합니다.
-            cmd.extend(["-f", "mpegts", "-analyzeduration", "100000"])
-        elif self.url.lower().startswith("rtsp://"):
+        if self.url.lower().startswith("rtsp://"):
             cmd.extend([
                 "-rtsp_transport", "tcp",
                 "-allowed_media_types", "video",  # 카메라 메타데이터(Data) 트랙 제외
@@ -12011,7 +12285,7 @@ class PacketFrameReader(FrameReader):
             # low_delay는 SW 디코더의 프레임 스레딩을 꺼서 5MP H.265가 실시간을 못 따라가므로 VAAPI에만 씁니다.
             cmd.extend(["-flags", "low_delay",
                         "-hwaccel", "vaapi", "-hwaccel_device", hw_device, "-hwaccel_output_format", "vaapi"])
-        cmd.extend(["-i", "pipe:0" if via_gst else self.url, "-an"])
+        cmd.extend(["-i", self.url, "-an"])
 
         # max_fps가 있으면 디코딩 직후 초당 max_fps장만 남깁니다(_ffmpeg_keep_filter, 버리기만 함).
         # select는 원래 PTS를 그대로 두므로 아래 showinfo PTS와 출력 프레임의 1:1 대응이 유지됩니다.
@@ -12088,18 +12362,12 @@ class PacketFrameReader(FrameReader):
             proc.kill()
             proc.wait()
 
-    def _packet_frames(self, via_gst):
-        """연결별로 프로세스·원본 폴더·프레임 번호를 분리합니다. 복귀 확인 중에는 현재 수신 상태를 건드리지 않습니다."""
-        info = self._last_stream_info if via_gst else None
-        if info is None:
-            info = self._probe_stream_info()
+    def _ffmpeg_frames(self):
+        """복귀 확인 중에는 기존 연결과 별개의 프로세스와 원본 폴더를 사용합니다."""
+        info = self._probe_stream_info()
         if info is None or not self.running:
             return
-        in_w, in_h, codec = info
-        gst_cmd = self._gst_transport_cmd(codec) if via_gst else None
-        if via_gst and gst_cmd is None:
-            logger.warning(f"[CAM:{self.ip}] GStreamer 원본 수신을 지원하지 않는 코덱: {codec}")
-            return
+        in_w, in_h, _ = info
         out_w, out_h = self._scaled_output_shape(in_w, in_h)
         frame_size = out_w * out_h * 3 // 2
         use_vaapi = self._ffmpeg_vaapi_enabled()
@@ -12110,19 +12378,17 @@ class PacketFrameReader(FrameReader):
             except Exception as e:
                 logger.warning(f"[CAM:{self.ip}] 원본 링버퍼 디렉터리 준비 실패: {e}")
                 return
-        cmd = self._build_ffmpeg_cmd(in_w, in_h, out_w, out_h, use_vaapi, ring_dir=ring_dir, via_gst=via_gst)
+        cmd = self._build_ffmpeg_cmd(in_w, in_h, out_w, out_h, use_vaapi, ring_dir=ring_dir)
         frame_info = {}
         cond = threading.Condition()
         state = {"frames": 0, "use_vaapi": use_vaapi, "vaapi_error": None, "last_runtime_warn_log": 0.0}
         error_lines = deque(maxlen=20)
-        proc = gst = None
-        stderr_thread = gst_thread = None
-        gst_errors = deque(maxlen=3)
-        mode = ("gstreamer" if via_gst else "ffmpeg") + ("_vaapi_pipe" if use_vaapi else "_cpu_pipe")
+        proc = stderr_thread = None
+        mode = "ffmpeg_vaapi_pipe" if use_vaapi else "ffmpeg_cpu_pipe"
         done = threading.Event()
         started = time.monotonic()
 
-        # FFmpeg의 RTSP 시간 제한은 표준입력 파이프에는 적용되지 않습니다. read()가 막혀도 빠져나옵니다.
+        # FFmpeg 출력 파이프에서 read()가 막혀도 빠져나옵니다.
         def watch_input():
             while not done.wait(1.0):
                 if not self.running or time.monotonic() > deadline:
@@ -12132,15 +12398,8 @@ class PacketFrameReader(FrameReader):
                     break
 
         try:
-            if via_gst:
-                gst = subprocess.Popen(gst_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                gst_thread = threading.Thread(target=self._drain_binary_log_pipe, args=(gst.stderr, gst_errors), daemon=True)
-                gst_thread.start()
-            proc = subprocess.Popen(cmd, stdin=gst.stdout if gst else subprocess.DEVNULL,
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    bufsize=frame_size * 2)
-            if gst:
-                gst.stdout.close()  # 읽는 쪽은 FFmpeg만 남깁니다.
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, bufsize=frame_size * 2)
             stderr_thread = threading.Thread(
                 target=self._drain_ffmpeg_stderr, args=(proc.stderr, frame_info, cond, state, error_lines), daemon=True
             )
@@ -12167,12 +12426,12 @@ class PacketFrameReader(FrameReader):
             # 여기까지 오면 수신이 스스로 끝난 것입니다(프로그램 종료·연결 교체로 닫을 때는 오지 않음).
             stderr_thread.join(timeout=0.5)
             if state["frames"] and self.running:
-                # 잘 받다가 끊긴 경우: 얼마나 받았는지와 FFmpeg·GStreamer가 남긴 마지막 오류를 남깁니다.
+                # 잘 받다가 끊긴 경우: 얼마나 받았는지와 FFmpeg가 남긴 마지막 오류를 남깁니다.
                 try:
                     rc = proc.wait(timeout=1.0)
                 except subprocess.TimeoutExpired:
                     rc = None
-                reason = " | ".join(list(error_lines)[-2:] + list(gst_errors)[-1:]) or "-"
+                reason = " | ".join(list(error_lines)[-2:]) or "-"
                 logger.warning(f"[CAM:{self.ip}] {mode} 수신이 끊겼습니다. {time.monotonic() - started:.0f}초 동안 "
                                f"{state['frames']}장 수신, 종료코드={rc}, 마지막 오류: {reason}")
             if state["frames"] == 0 and use_vaapi and state["vaapi_error"] and self.running:
@@ -12190,20 +12449,14 @@ class PacketFrameReader(FrameReader):
         finally:
             done.set()
             self._stop_packet_process(proc)
-            self._stop_packet_process(gst)
             if stderr_thread is not None:
                 stderr_thread.join(timeout=0.5)
-            if gst_thread is not None:
-                gst_thread.join(timeout=0.5)
-                if not state["frames"] and gst_errors:
-                    logger.warning(f"[CAM:{self.ip}] GStreamer 수신 실패: {' | '.join(gst_errors)}")
 
     def _run_packet_stream(self, via_gst):
         """예비 수신을 계속 처리하면서 직접 연결의 첫 프레임과 PTS가 확인된 경우에만 교체합니다."""
         max_lag_sec = max(1.0, float(self.decode_cfg["max_pts_lag_sec"]))
-        stream = self._packet_frames(via_gst)
+        stream = self._gst_frames() if via_gst else self._ffmpeg_frames()
         candidate = pending = pool = None
-        was_hw = self._ffmpeg_vaapi_enabled()
         received = False
         try:
             frame = next(stream, None)
@@ -12212,13 +12465,12 @@ class PacketFrameReader(FrameReader):
             while self.running and frame is not None:
                 source_fr, pts, is_key, mode, info, ring_dir = frame
                 if first:
-                    self._last_stream_info = info
                     self.source_shape = info[:2]
                     self._set_decode_pipeline(mode, ring_dir)
                     self.connected = True
                     first = False
                     self._connected_since = time.monotonic()
-                    fps = getattr(self, "_source_fps", None)
+                    fps = None if via_gst else getattr(self, "_source_fps", None)
                     logger.info(f"[CAM:{self.ip}] 수신 시작 mode={mode} 카메라={info[2]} {info[0]}x{info[1]} "
                                 f"{f'{fps:g}' if fps else '?'}fps pts={pts} ring={ring_dir}")
                 self._publish_frame(self._inference_frame(source_fr), source_fr, pts=pts, is_key=is_key)
@@ -12229,11 +12481,16 @@ class PacketFrameReader(FrameReader):
                     break
                 if (via_gst and pending is None and time.monotonic() >= retry_at
                         and not self.capture_in_progress()):
+                    retry_at = time.monotonic() + self._FFMPEG_RETRY_SEC
+                    if not self._should_use_ffmpeg_pipe():
+                        logger.warning(f"[CAM:{self.ip}] FFmpeg 실행 파일이 없어 GStreamer를 유지합니다.")
+                        frame = next(stream, None)
+                        continue
                     logger.info(f"[CAM:{self.ip}] GStreamer 수신 중 FFmpeg 직접 연결을 재시도합니다.")
                     pool = pool or concurrent.futures.ThreadPoolExecutor(max_workers=1)
-                    candidate = self._packet_frames(False)
+                    probe_hw = self._ffmpeg_vaapi_enabled()
+                    candidate = self._ffmpeg_frames()
                     pending = pool.submit(next, candidate, None)
-                    retry_at = time.monotonic() + self._FFMPEG_RETRY_SEC
                 if pending is not None and pending.done():
                     try:
                         ready = pending.result()
@@ -12259,9 +12516,13 @@ class PacketFrameReader(FrameReader):
                     else:
                         candidate.close()
                         candidate = None
-                        logger.warning(f"[CAM:{self.ip}] FFmpeg 직접 연결 실패, GStreamer 수신을 유지합니다.")
+                        if probe_hw and self._vaapi_disabled_reason is not None:
+                            # 복귀 확인 중에도 GPU 초기화가 실패하면 다음 프레임부터 CPU로 다시 확인합니다.
+                            retry_at = time.monotonic()
+                        else:
+                            logger.warning(f"[CAM:{self.ip}] FFmpeg 직접 연결 실패, GStreamer 수신을 유지합니다.")
                 frame = next(stream, None)
-            return received or (was_hw and self._vaapi_disabled_reason is not None)
+            return received
         except Exception as e:
             logger.warning(f"[CAM:{self.ip}] 원본 영상 수신 오류: {self._short_external_output(e)}")
             return False
@@ -12281,27 +12542,60 @@ class PacketFrameReader(FrameReader):
     def _run_gstreamer_pipe(self):
         return self._run_packet_stream(via_gst=True)
 
-    def _run(self):
-        # 일반·과속 공통 순서. 직접 연결 실패 시에만 GStreamer가 압축 원본을 FFmpeg에 넘깁니다.
-        paths = [("FFmpeg", self._should_use_ffmpeg_pipe, self._run_ffmpeg_pipe),
-                 ("GStreamer", self._should_use_gstreamer_pipe, self._run_gstreamer_pipe)]
+    _FFMPEG_CONNECT_RETRIES = 3
+    _FFMPEG_CONNECT_DELAY = 5.0
+
+    def _wait_ffmpeg_retry(self):
+        """단말기 종료나 카메라 설정 변경 시 대기를 바로 끝냅니다."""
+        until = time.monotonic() + self._FFMPEG_CONNECT_DELAY
         while self.running:
-            for name, available, receive in paths:
-                if not available():
-                    continue
-                if receive():
-                    break
+            remaining = until - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.2, remaining))
+
+    def _run(self):
+        retries = 0
+        while self.running:
+            self._last_attempt_mono = time.monotonic()
+            available = self._should_use_ffmpeg_pipe()
+            if available:
+                first_fid = self.fid
+                previous_error = self._vaapi_disabled_reason
+                received = self._run_ffmpeg_pipe()
                 if self._stopping():
-                    time.sleep(0.2)
-                    break
-                if not self.decode_cfg["fallback_to_cpu"]:
-                    time.sleep(5)
-                    break
-                logger.warning(f"[CAM:{self.ip}] {name} 수신 실패, 다음 수신 방식을 시도합니다.")
-            else:
-                if self.running:
-                    logger.warning(f"[CAM:{self.ip}] OpenCV 예비 수신 중에는 원본 영상 저장이 불가능합니다.")
-                    self._run_opencv()
+                    return
+                if previous_error is None and self._vaapi_disabled_reason is not None:
+                    # VAAPI 초기화 오류는 재접속 횟수에 넣지 않고 즉시 FFmpeg CPU로 다시 엽니다.
+                    continue
+                if received and self.fid != first_fid:
+                    # 한두 장만 받고 끊기는 연결은 복구로 세지 않습니다. 정상 수신 뒤에는 즉시 재접속합니다.
+                    uptime = self.frame_meta["recv_monotonic"] - self._pipeline_started_mono
+                    if uptime >= self._FFMPEG_CONNECT_DELAY:
+                        retries = 0
+                        continue
+
+            fallback = self.decode_cfg["fallback_to_cpu"]
+            if not fallback or (available and retries < self._FFMPEG_CONNECT_RETRIES):
+                retries += 1
+                attempt = f"{retries}/{self._FFMPEG_CONNECT_RETRIES}" if fallback else f"{retries}회, 예비 수신 꺼짐"
+                logger.warning(f"[CAM:{self.ip}] FFmpeg 연결 실패. {self._FFMPEG_CONNECT_DELAY:g}초 후 재시도({attempt})")
+                self._wait_ffmpeg_retry()
+                continue
+
+            reason = f"FFmpeg 재시도 {retries}회 실패" if available else "ffmpeg 또는 ffprobe 없음"
+            retries = 0
+            if self.running and self._should_use_gstreamer_pipe():
+                logger.warning(f"[CAM:{self.ip}] {reason}. GStreamer 수신을 시도합니다.")
+                received = self._run_gstreamer_pipe()
+                if self._stopping():
+                    return
+                if received:
+                    continue
+                reason = "GStreamer 수신 실패"
+            if self.running:
+                logger.warning(f"[CAM:{self.ip}] {reason}. OpenCV 예비 수신 중에는 원본 영상 저장이 불가능합니다.")
+                self._run_opencv()
 
 
 class SpeedFrameReader(PacketFrameReader):
@@ -12606,10 +12900,9 @@ class Camera:
         reader_cls, max_fps, max_width = self._reader_spec()
         reader = reader_cls(url, self.ip, max_fps=max_fps, source_max_width=max_width,
                             inference_size=self._reader_inference_size)
-        if isinstance(reader, SpeedFrameReader):
-            reader.capture_in_progress = lambda: bool(self.plr_follow)
-        elif isinstance(reader, PacketFrameReader) and reader.packet_ring is not None:
-            reader.capture_in_progress = lambda: bool(self.recorder.clips)
+        if isinstance(reader, PacketFrameReader):
+            # 과속과 일반 이벤트가 같이 있는 카메라는 두 녹화 구간을 모두 보호합니다.
+            reader.capture_in_progress = lambda: bool(self.plr_follow or self.recorder.clips)
         return reader
 
     def process_frame(self, include_source=False):
@@ -14482,6 +14775,10 @@ def main():
                 res = worker.result_buffer.get()
 
                 if res is None:
+                    # 카메라 연결 재시도 중에는 워커에 새 프레임이 오지 않습니다. 시도가 멎으면 기존 감시를 적용합니다.
+                    if (not c.reader.connected and time.monotonic() - getattr(c.reader, "_last_attempt_mono", -float("inf"))
+                            < WATCHDOG_TIMEOUT):
+                        last_worker_active_times[c.ip] = now_time
                     # 좀비 스레드(Deadlock) 감지 및 핫스왑 복구
                     if (now_time - last_worker_active_times.get(c.ip, now_time)) > WATCHDOG_TIMEOUT:
                         logger.error(f"🚨 [WATCHDOG] CAM:{c.cam_id}({c.ip}) 스레드 데드락(Zombie) 감지! 핫스왑(Hot-Swap) 복구를 진행합니다.")

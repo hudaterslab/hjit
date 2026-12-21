@@ -142,6 +142,9 @@ def load_bundle(folder):
 def clip_shift(bundle):
     """ffmpeg는 재생할 때 입력의 첫 PTS를 0으로 당깁니다. 저장 때의 PTS = 재생 PTS + 이 값.
     clip.ts 안의 시각은 26.5시간마다 0으로 돌아가므로, 저장 때 구간(clip_covered)으로 몇 바퀴 돌았는지 맞춥니다."""
+    if bundle["meta"].get("transport") == "gstreamer":
+        # splitmuxsink가 TS에 더한 오프셋 대신 첫 키프레임의 실제 수신 PTS를 씁니다.
+        return float(bundle["header"]["clip_covered"][0])
     out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=start_time", "-of", "csv=p=0",
                           str(bundle["clip"])], capture_output=True, text=True).stdout.strip()
     start = float(out)
