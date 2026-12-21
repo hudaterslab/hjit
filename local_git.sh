@@ -142,6 +142,9 @@ done
 for cmd in ffmpeg dxrt-cli; do
     command -v "$cmd" > /dev/null 2>&1 || missing+=("$cmd")
 done
+# GStreamer 예비 수신(FFmpeg가 안 될 때)에 필요합니다. 없으면 OpenCV로 넘어가 원본 저장·과속 전송이 안 됩니다.
+python3 -c 'import gi; gi.require_version("Gst", "1.0"); from gi.repository import Gst' > /dev/null 2>&1 \
+    || missing+=("gir1.2-gstreamer-1.0·gir1.2-gst-plugins-base-1.0(GStreamer 예비 수신)")
 if [ ${#missing[@]} -gt 0 ]; then
     echo "   ⚠️ 빠진 라이브러리·프로그램: ${missing[*]} (따로 설치해야 합니다)"
 else
