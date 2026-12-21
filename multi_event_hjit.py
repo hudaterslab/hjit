@@ -476,7 +476,7 @@ def load_system_config():
         # topdown(1280x736 NHWC 입력)은 DXRT ORT 후처리를 씁니다.
         "model_use_ort": {"TOPDOWN": True},
         "video_decode": {
-            "backend": "gstreamer",
+            "backend": "ffmpeg",
             "hw_acceleration": "auto",
             "hw_device": "/dev/dri/renderD128",
             "fallback_to_cpu": True,
@@ -11865,9 +11865,8 @@ class PacketFrameReader(FrameReader):
             # 일반 이벤트는 뒤 구간까지 다 받은 뒤 앞 구간을 복사합니다. 과속과 겸용이면 더 긴 쪽을 씁니다.
             keep = float(SYS_CFG["REC_PRE_SEC"]) + float(SYS_CFG["REC_POST_SEC"]) + 15.0
             fullres_cfg = dict(fullres_cfg, ring_sec=max(keep, float(fullres_cfg["ring_sec"])) if self._SPEED_READER else keep)
-        self.packet_ring = PacketRing(ip, fullres_cfg) if save_original or fullres_cfg["enabled"] else None
-        self._gst_first = not self._SPEED_READER and str(self.decode_cfg["backend"]).strip().lower() in (
-            "auto", "gstreamer", "gst", "gst_vaapi")
+        save_plates = self._SPEED_READER and fullres_cfg["enabled"]
+        self.packet_ring = PacketRing(ip, fullres_cfg) if save_original or save_plates else None
         self._ring_gen_dir = None
         self._pts_window = deque(maxlen=PTS_SMOOTH_WINDOW)
         self._pts_offset_min = None
@@ -11923,8 +11922,7 @@ class PacketFrameReader(FrameReader):
                 return None
             return float(pts + self._pts_offset_min)
     def _should_use_ffmpeg_pipe(self):
-        # 과속 카메라는 전역 backend와 상관없이 FFmpeg 직접 연결을 먼저 씁니다.
-        # 다른 카메라는 공통 수신기 FrameReader가 backend를 그대로 따릅니다.
+        # 기존 단말기의 backend가 gstreamer여도 모든 이벤트 카메라는 FFmpeg 직접 연결이 우선입니다.
         return bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
     def _ffmpeg_vaapi_enabled(self):
         if self._vaapi_disabled_reason is not None:
@@ -12064,7 +12062,7 @@ class PacketFrameReader(FrameReader):
 
     def _packet_frames(self, via_gst):
         """연결별로 프로세스·원본 폴더·프레임 번호를 분리합니다. 복귀 확인 중에는 현재 수신 상태를 건드리지 않습니다."""
-        info = self._last_stream_info if via_gst and not self._gst_first else None
+        info = self._last_stream_info if via_gst else None
         if info is None:
             info = self._probe_stream_info()
         if info is None or not self.running:
@@ -12188,7 +12186,7 @@ class PacketFrameReader(FrameReader):
                 if lag is not None and lag > max_lag_sec:
                     logger.warning(f"[CAM:{self.ip}] 수신 지연 {lag:.1f}s 누적 ({mode}) → 재접속합니다.")
                     break
-                if (via_gst and not self._gst_first and pending is None and time.monotonic() >= retry_at
+                if (via_gst and pending is None and time.monotonic() >= retry_at
                         and not self.capture_in_progress()):
                     logger.info(f"[CAM:{self.ip}] GStreamer 수신 중 FFmpeg 직접 연결을 재시도합니다.")
                     pool = pool or concurrent.futures.ThreadPoolExecutor(max_workers=1)
@@ -12204,11 +12202,11 @@ class PacketFrameReader(FrameReader):
                     pending = None
                     has_pts = ready is not None and ready[1] is not None
                     if has_pts and self.capture_in_progress():
-                        # 확인 도중 과속 판정이 났으면 차량 추적을 끝낸 뒤 새 연결을 엽니다.
+                        # 연결을 바꾸면 원본 폴더와 PTS가 바뀌므로 진행 중인 이벤트 구간을 먼저 마칩니다.
                         candidate.close()
                         candidate = None
                         retry_at = time.monotonic()
-                        logger.info(f"[CAM:{self.ip}] 번호판 원본 구간을 확보한 뒤 FFmpeg 복귀를 재시도합니다.")
+                        logger.info(f"[CAM:{self.ip}] 이벤트 원본 구간을 확보한 뒤 FFmpeg 복귀를 재시도합니다.")
                     elif has_pts:
                         stream.close()
                         stream, frame, candidate = candidate, ready, None
@@ -12242,11 +12240,9 @@ class PacketFrameReader(FrameReader):
         return self._run_packet_stream(via_gst=True)
 
     def _run(self):
-        # 일반 이벤트는 기존 GStreamer 우선 설정을 유지합니다. 과속은 항상 FFmpeg 직접 연결부터 시도합니다.
+        # 일반·과속 공통 순서. 직접 연결 실패 시에만 GStreamer가 압축 원본을 FFmpeg에 넘깁니다.
         paths = [("FFmpeg", self._should_use_ffmpeg_pipe, self._run_ffmpeg_pipe),
                  ("GStreamer", self._should_use_gstreamer_pipe, self._run_gstreamer_pipe)]
-        if self._gst_first:
-            paths.reverse()
         while self.running:
             for name, available, receive in paths:
                 if not available():
@@ -12525,7 +12521,7 @@ class Camera:
     def _reader_spec(self):
         """이 카메라 이벤트들의 수신 이름표(BaseEventDetector.stream_spec)를 합쳐 수신기 하나를 정합니다.
         반환 (수신기 클래스, 초당 장수 상한(None = 전부), 원본 가로 상한).
-        - 수신기: 과속은 SpeedFrameReader, 일반 이벤트는 원본을 남기면 PacketFrameReader, 그 밖은 FrameReader
+        - 수신기: 과속은 SpeedFrameReader, 일반 이벤트는 저장 여부와 관계없이 PacketFrameReader
         - 초당 장수: 하나라도 전부(None)를 원하면 전부, 아니면 가장 큰 값
         - 원본 가로: 가장 큰 값(Backreach 1280, 그 밖 720)"""
         specs = [EVENT_REGISTRY[e].stream_spec() for e in self.events if e in EVENT_REGISTRY] or [BaseEventDetector.stream_spec()]
@@ -12535,7 +12531,7 @@ class Camera:
         rates = [fps for _, fps, _ in specs]
         max_fps = None if any(fps is None for fps in rates) else max(rates)
         reader_cls = globals()[own[0]] if own else FrameReader
-        if reader_cls is FrameReader and self.events and SYS_CFG["video_record"]["save_original"]:
+        if reader_cls is FrameReader and self.events:
             reader_cls = PacketFrameReader
         return reader_cls, max_fps, max(width for _, _, width in specs)
 
@@ -12570,6 +12566,8 @@ class Camera:
                             inference_size=self._reader_inference_size)
         if isinstance(reader, SpeedFrameReader):
             reader.capture_in_progress = lambda: bool(self.plr_follow)
+        elif isinstance(reader, PacketFrameReader) and reader.packet_ring is not None:
+            reader.capture_in_progress = lambda: bool(self.recorder.clips)
         return reader
 
     def process_frame(self, include_source=False):
