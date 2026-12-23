@@ -5212,7 +5212,8 @@ YT_DEFAULT_CONFIG = {
     # danger_zone_width_ratio(40ft 길이 비율)를 씁니다. 바닥 흰 점선은 차선이 아니라 약 2.5m 눈금입니다(12/05).
     "hds_side_lanes": 0.5,
     # 격자 구역(12/09 사용자 설계·판독, YTGridZones): 카메라별 바닥 흰 점선 10칸을 grid_col_split개씩 나눈 열 × 화면 20행.
-    # vision_map과 같이 있어야 씀. vision_grid에는 실제 흰 점선 11줄만 적음(나눈 선은 코드가 칸 가운데에 그음).
+    # vision_map 없이도 단말 화면과 관제 사진·영상에 격자 선을 표시합니다. 격자 판정에는 vision_map이 필요합니다.
+    # vision_grid에는 실제 흰 점선 11줄만 적음(나눈 선은 코드가 칸 가운데에 그음).
     # 인천(12/23 사용자 확인)은 바닥이 점선이 아니라 차선마다 실선 두 줄이고 차선 사이에 좁은 틈이 있음: bounds에 실선을 모두 적고
     # (1호기 14줄 = 13칸) "gaps"에 틈인 칸 번호(왼쪽부터 0)를 적음. 틈은 차선으로 안 고르고, 카메라 밀림은 이 실선 전체로 잼.
     # 줄 수는 카메라마다 달라도 됨. gaps가 없으면 평택처럼 점선 칸 모두가 차선.
@@ -8186,7 +8187,7 @@ class YTDischargeMonitor:
         vmap = self.config.get("vision_map")
         self.vision = VisionCraneState(vmap, self.config, name) if self.config.get("yt_vision_state") and vmap else None
         self.grid = None
-        self.view_grid = None   # 화면에 선만 그리는 격자: vision_grid는 있고 vision_map이 아직 없는 카메라(인천 1호기 12/23 사용자). 판정에는 안 씀
+        self.view_grid = None   # 표시용 격자. 단말 화면과 관제 사진·영상에만 그리고 판정에는 쓰지 않습니다.
         if self.config.get("vision_grid"):
             try:
                 grid = YTGridZones(self.config["vision_grid"], self.vision, self.config, name)
@@ -8194,7 +8195,7 @@ class YTDischargeMonitor:
                     self.grid = grid
                 else:
                     self.view_grid = grid
-                    logger.info(f"[YT GRID] {name} 격자 선만 화면에 그림(vision_map이 없어 판정에는 안 씀): 차선 {len(grid.lane_cells)}개")
+                    logger.info(f"[YT GRID] {name} 단말 화면과 관제 사진·영상에 격자 표시(판정에는 안 씀): 차선 {len(grid.lane_cells)}개")
             except (KeyError, TypeError, ValueError) as e:
                 logger.warning(f"[YT] {name} vision_grid를 못 읽어 격자 구역을 안 씀: {e}")
         if self.config.get("yt_vision_state"):
@@ -9537,7 +9538,6 @@ def yt_event_overlay(image, snapshot, event_name, trace, ui=1.0):
     사람 진입은 그 사람이 들어간 구역(decision_trace danger_zone, 하차 구역이면 주황, 차 진행 차로면 하늘) 하나, 헤드압착은 낙하 예상 구역(자홍)만.
     다른 YT의 구역·작업 칸 빨강은 단말 화면(yt_draw_zones)에만 그립니다."""
     snap = dict(snapshot or {})
-    snap.pop("grid_view", None)   # 선만 그리는 격자는 단말 화면에만
     if snap.get("grid"):
         snap["grid"] = {**snap["grid"], "hds_on": False}
     shapes = []
@@ -14517,10 +14517,7 @@ class Camera:
             cv2.polylines(fr, [(np.asarray(self.roi_poly) * scale).astype(np.int32)], True, roi_color, th(2))
         if self.yt_monitor is not None:
             # 격자와 YT 위험구역(5번, 노랑, 차선과 나란한 사변형)·운전자 하차 구역(주황): 반투명으로 칠하고 테두리를 그립니다.
-            snap = self.yt_monitor.snapshot
-            if for_record:
-                snap = {k: v for k, v in snap.items() if k != "grid_view"}   # 선만 그리는 격자는 단말 화면에만(관제 영상은 그대로)
-            yt_draw_zones(fr, snap, self.yt_zone_shapes(), scale=scale, ui=ui)
+            yt_draw_zones(fr, self.yt_monitor.snapshot, self.yt_zone_shapes(), scale=scale, ui=ui)
         for p1, p2 in zip(self.roi_lines[0::2], self.roi_lines[1::2]):
             cv2.line(fr, display_point(*p1), display_point(*p2), (0, 0, 255), th(2))
 
