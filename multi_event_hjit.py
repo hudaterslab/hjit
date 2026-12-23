@@ -5206,6 +5206,8 @@ YT_DEFAULT_CONFIG = {
     "hds_side_lanes": 0.5,
     # 격자 구역(12/09 사용자 설계·판독, YTGridZones): 카메라별 바닥 흰 점선 10칸을 grid_col_split개씩 나눈 열 × 화면 20행.
     # vision_map과 같이 있어야 씀. vision_grid에는 실제 흰 점선 11줄만 적음(나눈 선은 코드가 칸 가운데에 그음).
+    # 인천(12/23)은 바닥이 점선이 아니라 차선마다 실선 두 줄이라 bounds에 차선 경계(옆 차선과의 틈 가운데)를 적음: 한 칸 = 차선 하나.
+    # 줄 수는 카메라마다 달라도 됨(1호기는 차선 6개라 7줄). "marks": [{"x", "slope"}]에 실제 실선을 적으면 카메라 밀림을 그 선으로 잼.
     # {"ref_w", "ref_h", "rows", "flip", "offset_px", "bounds": [{"x", "slope"} × 11]}(x = x + slope × (y − ref_h/2), 왼쪽부터)
     "vision_grid": None,
     "grid_col_split": 2,         # 흰 점선 칸 하나를 몇 열로 나눌지(12/10 사용자 "20×20": 2 → 20열 반 칸, 1이면 예전 10열)
@@ -6526,8 +6528,10 @@ class YTGridZones:
     def __init__(self, grid, vision, cfg, name=""):
         # 실제 바닥 흰 점선 11줄(카메라 밀림 확인은 이 선으로). 열 경계는 점선 칸을 grid_col_split개씩 나눈 선(점선 + 가운데 선)
         self.dash_bounds = [{"x": float(b["x"]), "slope": float(b["slope"])} for b in grid["bounds"]]
-        if len(self.dash_bounds) != 11:
-            raise ValueError(f"vision_grid bounds {len(self.dash_bounds)}개(11개여야 함)")
+        if len(self.dash_bounds) < 2 or any(a["x"] >= b["x"] for a, b in zip(self.dash_bounds, self.dash_bounds[1:])):
+            raise ValueError(f"vision_grid bounds {len(self.dash_bounds)}개(2개 이상, 왼쪽부터 적어야 함)")
+        # 바닥이 실선인 카메라(인천)의 실제 선: 있으면 카메라 밀림을 점선 조각 대신 이 선 전체를 맞춰 잼(_solid_shift)
+        self.marks = [(float(b["x"]), float(b["slope"])) for b in grid.get("marks") or []]
         split = max(1, int(cfg.get("grid_col_split", 2) or 1))
         self.bounds = [{"x": a["x"] + (b["x"] - a["x"]) * k / split, "slope": a["slope"] + (b["slope"] - a["slope"]) * k / split}
                        for a, b in zip(self.dash_bounds, self.dash_bounds[1:]) for k in range(split)] + [self.dash_bounds[-1]]
@@ -6535,7 +6539,7 @@ class YTGridZones:
         self.split = split
         # 차선 목록(12/10 사용자 "PLC 방식도 그리드에 맞춰"): 차선마다 점선 번호 쌍 [시작, 끝](차선 = 점선 2칸). 226은 차선 사이에 빈 칸이
         # 있어 카메라마다 적음. PLC 방식 작업 칸(점선 한 칸)을 이 차선 열 안에서 고릅니다(없으면 F가 놓인 점선 한 칸).
-        self.lanes = [(int(a), int(b)) for a, b in (grid.get("lanes") or []) if 0 <= int(a) < int(b) <= 10]
+        self.lanes = [(int(a), int(b)) for a, b in (grid.get("lanes") or []) if 0 <= int(a) < int(b) < len(self.dash_bounds)]
         self.ref_w, self.ref_h = float(grid.get("ref_w", 1280)), float(grid.get("ref_h", 720))
         self.rows, self.flip = int(grid.get("rows", 20)), bool(grid.get("flip", False))
         self.offset = float(grid.get("offset_px", 0.0))   # ref px, 카메라 밀림을 더함
@@ -7760,6 +7764,11 @@ class YTGridZones:
         self._scale((frame.shape[1], frame.shape[0]))
         try:
             small = frame if (self.sx, self.sy) == (1.0, 1.0) else cv2.resize(frame, (int(self.ref_w), int(self.ref_h)))
+            if self.marks:
+                dx = self._solid_shift(small)
+                if dx is not None:
+                    self._apply_drift(dx)
+                return
             hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
             th = cv2.morphologyEx(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), cv2.MORPH_TOPHAT,
                                   cv2.getStructuringElement(cv2.MORPH_RECT, (31, 31)))
@@ -7770,13 +7779,37 @@ class YTGridZones:
         for i in range(1, n):
             if 25 <= st[i][3] <= 220 and 3 <= st[i][2] <= 22 and st[i][3] >= 3 * st[i][2]:
                 x, y = cen[i]
-                dd = [x - (b["x"] + self.offset + b["slope"] * (y - self.ref_h / 2)) for b in self.dash_bounds[1:10]]
+                dd = [x - (b["x"] + self.offset + b["slope"] * (y - self.ref_h / 2)) for b in self.dash_bounds[1:-1]]
                 j = int(np.argmin(np.abs(dd)))
                 if abs(dd[j]) <= 25:
                     dxs.append(dd[j])
         if len(dxs) < 8:
             return
-        dx = float(np.median(dxs))
+        self._apply_drift(float(np.median(dxs)))
+
+    def _solid_shift(self, small):
+        """실선 바닥(인천 vision_grid marks)의 가로 밀림(ref px, 지금 격자 자리 기준). 선 전체를 -45~45px 옮겨 보며 가늘고 흰 줄과 가장 많이
+        겹치는 자리를 고릅니다. 선이 두 줄씩(간격 약 23px) 붙어 있어 선마다 가까운 줄을 찾으면 옆 줄에 붙으므로 한꺼번에 맞춥니다.
+        겹친 비율이 0.25보다 낮거나(밤·비·차에 가림) 6px 넘게 떨어진 다른 자리보다 1.25배 넘게 좋지 않으면 None(이번에는 안 잼)."""
+        h, w = small.shape[:2]
+        gray = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (1, 9), 0)
+        th = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, np.ones((1, 13), np.uint8))
+        white = ((th > 12) & (cv2.cvtColor(small, cv2.COLOR_BGR2HSV)[..., 1] < 90)).astype(np.uint8)
+        white = cv2.dilate(white, np.ones((1, 3), np.uint8))
+        ys = np.arange(int(h * 0.24), int(h * 0.98), 4)
+        xs = np.concatenate([x + self.offset + s * (ys - self.ref_h / 2) for x, s in self.marks])
+        yy = np.tile(ys, len(self.marks))
+        shifts = np.arange(-45, 46)
+        rate = np.array([white[yy, np.clip(np.round(xs + d).astype(int), 0, w - 1)].mean() for d in shifts])
+        k = int(np.argmax(rate))
+        away = rate[np.abs(shifts - shifts[k]) > 6]
+        if rate[k] < 0.25 or rate[k] < 1.25 * float(away.max()):
+            return None
+        near = np.abs(shifts - shifts[k]) <= 2
+        return float((shifts[near] * rate[near]).sum() / rate[near].sum())
+
+    def _apply_drift(self, dx):
+        """잰 밀림 dx가 3번 이어 grid_drift_min_px를 넘으면 격자와 학습 지도를 옮깁니다(check_drift)."""
         if abs(dx) < float(self.cfg.get("grid_drift_min_px", 6.0)):
             self.drift_hits = []
             return
