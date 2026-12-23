@@ -1447,6 +1447,13 @@ def speaker_hud(key, text, state):
     SPEAKER_HUD[key] = (text, state, time.monotonic())
 
 
+def wizard_event_config(events, old_conf):
+    """마법사로 다시 정해도 그대로 두는 카메라별 판정 설정(cameras.json event_config, 사람이 적은 값): 과속과 YT 두 이벤트
+    (격자 vision_grid 등, 12/23 ROI를 다시 그리면 격자가 지워지던 것) 가운데 새로 고른 이벤트 것만."""
+    old = (old_conf or {}).get("event_config") or {}
+    return {name: old[name] for name in (SPEEDING_EVENT, *YT_EVENTS) if name in events and old.get(name)}
+
+
 def wizard_site_sound(events, old_conf):
     """마법사가 cameras.json에 적을 speaker_enable·ip_speaker·sound: 방송하는 이벤트(과속, SITE_SOUND_DETECT_EVENTS)를
     고른 카메라에 묻지 않고 false·"none"·"none"으로 적어 둡니다(사람이 나중에 채움). 전에 적어 둔 값은 그대로 둡니다."""
@@ -7831,6 +7838,8 @@ class YTGridZones:
     def shift(self, dx):
         """격자와 학습 지도(착지 자리·차선 띠·고정물·세우는 자리)를 ref px dx만큼 같이 옮깁니다."""
         self.offset += dx
+        if self.vision is None:
+            return   # 화면에 선만 그리는 격자(view_grid): 옮길 학습 지도가 없음
         fx = dx * self.sx
         sh = lambda b: [b[0] + fx, b[1], b[2] + fx, b[3]]
         for ln in self.vision.lanes:
@@ -8150,9 +8159,15 @@ class YTDischargeMonitor:
         vmap = self.config.get("vision_map")
         self.vision = VisionCraneState(vmap, self.config, name) if self.config.get("yt_vision_state") and vmap else None
         self.grid = None
-        if self.vision is not None and self.config.get("vision_grid"):
+        self.view_grid = None   # 화면에 선만 그리는 격자: vision_grid는 있고 vision_map이 아직 없는 카메라(인천 1호기 12/23 사용자). 판정에는 안 씀
+        if self.config.get("vision_grid"):
             try:
-                self.grid = YTGridZones(self.config["vision_grid"], self.vision, self.config, name)
+                grid = YTGridZones(self.config["vision_grid"], self.vision, self.config, name)
+                if self.vision is not None:
+                    self.grid = grid
+                else:
+                    self.view_grid = grid
+                    logger.info(f"[YT GRID] {name} 격자 선만 화면에 그림(vision_map이 없어 판정에는 안 씀): 차선 {len(grid.lane_cells)}개")
             except (KeyError, TypeError, ValueError) as e:
                 logger.warning(f"[YT] {name} vision_grid를 못 읽어 격자 구역을 안 씀: {e}")
         if self.config.get("yt_vision_state"):
@@ -8419,12 +8434,15 @@ class YTDischargeMonitor:
                     self.grid.use_unit_heads(self.snapshot["units"])
                 self.grid.keep_exit_head()
                 self.grid.add_edge_drivers(self.snapshot["units"])
-                self.snapshot["grid"] = dict(self.grid.view or {}, lines=self._grid_lines())
+                self.snapshot["grid"] = dict(self.grid.view or {}, lines=self._grid_lines(), cols=self._grid_cols())
                 self.snapshot["grid_zones"] = self.grid.zones(drop)
             elif self.grid is not None and frame_size:
                 # 낙하 창 정보가 없는 프레임(PLC·영상 상태 없음)도 격자 선은 그림(12/10 사용자)
                 self.grid._scale(frame_size)
                 self.snapshot["grid"] = {"lines": self._grid_lines()}
+            if self.view_grid is not None and frame_size:
+                self.view_grid._scale(frame_size)
+                self.snapshot["grid_view"] = self._grid_lines(self.view_grid)
             return self.snapshot
 
     def _plc_state(self, t, plc, lane):
@@ -8452,20 +8470,26 @@ class YTDischargeMonitor:
         # 접근 단계는 호이스트가 approach_h 아래로 내려왔을 때만(12/13 밤 사용자: 영상처럼 높이 떠 있어도 켜면 구역 시간이 47% 늘었음)
         return {"state": st, "lane": lane, "grab": locked, "s": None, "approach": H >= pd.get("approach_h", pd.get("hds_lock_h", 2000))}
 
-    def _grid_lines(self):
-        """화면에 그릴 격자 선(진한 초록): 열 경계 ncols + 1줄(점선 + 가운데 선), 행 경계 rows − 1줄."""
-        g = self.grid
+    def _grid_cols(self, g=None):
+        """격자 열 경계 선 ncols + 1줄(번호 = 열 번호. 작업 칸을 칠할 때 씀)."""
+        g = g or self.grid
+        return [((g.X(i, 0), 0.0), (g.X(i, g.H), g.H)) for i in range(g.ncols + 1)] if g.W is not None else []
+
+    def _grid_lines(self, g=None):
+        """화면에 그릴 격자 선(진한 초록): 열 경계 ncols + 1줄(점선 + 가운데 선, 차선 사이 틈의 가운데 선은 뺌), 행 경계 rows − 1줄."""
+        g = g or self.grid
         if g.W is None:
             return []
-        lines = [((g.X(i, 0), 0.0), (g.X(i, g.H), g.H)) for i in range(g.ncols + 1) if i % g.split == 0 or i // g.split not in g.gaps]
+        lines = [ln for i, ln in enumerate(self._grid_cols(g)) if i % g.split == 0 or i // g.split not in g.gaps]
         lines += [((g.X(0, r * g.rh()), r * g.rh()), (g.X(g.ncols, r * g.rh()), r * g.rh())) for r in range(1, g.rows)]
         return lines
 
     def check_grid(self, t, frame):
         """카메라 밀림 확인(격자 구역을 쓰는 카메라만, 메인 루프에서 프레임마다 불러도 grid_drift_check_sec마다 한 번)."""
-        if self.grid is not None:
+        grid = self.grid or self.view_grid
+        if grid is not None:
             with self.lock:
-                self.grid.check_drift(t, frame)
+                grid.check_drift(t, frame)
 
     def _usable_proxy(self, frame_size):
         """스프레더 방식 설정(spreader_proxy)을 쓸 수 있으면 그 값, 아니면 None. 설정 기준 화면(ref_w × ref_h)과 지금 화면(가로, 세로)의
@@ -9416,19 +9440,21 @@ def yt_draw_zones(image, snapshot, shapes, scale=(1.0, 1.0), ui=1.0):
     def pt(x, y):
         return int(round(x * sx)), int(round(y * sy))
 
+    for (x1, y1), (x2, y2) in snapshot.get("grid_view") or []:   # 판정에 안 쓰는 격자(vision_map 없음): 선만
+        cv2.line(image, pt(x1, y1), pt(x2, y2), (40, 140, 20), max(1, int(round(ui))))
     grid = snapshot.get("grid")
     if grid:
-        lines = grid.get("lines", [])
+        lines, cols = grid.get("lines", []), grid.get("cols", [])
         for (x1, y1), (x2, y2) in lines:
             cv2.line(image, pt(x1, y1), pt(x2, y2), (40, 140, 20), max(1, int(round(ui))))
         # 작업 칸 빨강은 위험구역(노랑 D)과 다를 때만 따로 칠함. 같으면(12/10 하나로 합침) 노랑 하나만 보이게(겹쳐 칠하면 노랑이 묻혀 안 보였음)
-        if grid.get("hds_on") and grid.get("W") and grid.get("W") != grid.get("D") and len(lines) >= 11:
+        if grid.get("hds_on") and grid.get("W") and grid.get("W") != grid.get("D") and cols:
             c0, c1, r0, r1 = grid["W"]
-            hh = lines[0][1][1]
+            hh = cols[0][1][1]
             y0, y1 = r0 * hh / 20.0, (r1 + 1) * hh / 20.0
 
             def xl(i, y):
-                (ax, ay), (bx, by) = lines[i]
+                (ax, ay), (bx, by) = cols[i]
                 return ax + (bx - ax) * (y - ay) / max(1.0, by - ay)
             poly = np.array([pt(xl(c0, y0), y0), pt(xl(c1 + 1, y0), y0), pt(xl(c1 + 1, y1), y1), pt(xl(c0, y1), y1)], np.int32)
             layer = image.copy()
@@ -9478,6 +9504,7 @@ def yt_event_overlay(image, snapshot, event_name, trace, ui=1.0):
     사람 진입은 그 사람이 들어간 구역(decision_trace danger_zone, 하차 구역이면 주황, 차 진행 차로면 하늘) 하나, 헤드압착은 낙하 예상 구역(자홍)만.
     다른 YT의 구역·작업 칸 빨강은 단말 화면(yt_draw_zones)에만 그립니다."""
     snap = dict(snapshot or {})
+    snap.pop("grid_view", None)   # 선만 그리는 격자는 단말 화면에만
     if snap.get("grid"):
         snap["grid"] = {**snap["grid"], "hds_on": False}
     shapes = []
@@ -9758,10 +9785,6 @@ def run_wizard_batch_mode(rtsp_list, existing_configs=None):
                         roi_p = get_roi_points_scaled(frames[local_idx], f"Polygon - CAM: {ip}")
                     # YT 위험구역(5번, 노랑)은 그리지 않습니다. 감시가 시작되면 빈 샤시로 자동으로 만듭니다.
                     old_conf = configs.get(ip) or {}
-                    speeding_cfg = None
-                    if SPEEDING_EVENT in events:
-                        # 과속: 카메라별 설정(cameras.json event_config.speeding, 사람이 적은 값)은 다시 정해도 그대로 둡니다.
-                        speeding_cfg = (old_conf.get("event_config") or {}).get(SPEEDING_EVENT)
 
                     # 다시 정한 카메라는 예전 설정 위에 덧쓰지 않고 새로 씁니다.
                     # 관제 전송 켜짐·꺼짐(receiver_event_status, 사람이 적는 값)은 새로 고른 이벤트 것만 남깁니다.
@@ -9772,9 +9795,7 @@ def run_wizard_batch_mode(rtsp_list, existing_configs=None):
                         "roi_poly_norm": roi_p,
                         "roi_lines_norm": []
                     }
-                    event_cfg = {}
-                    if speeding_cfg:
-                        event_cfg[SPEEDING_EVENT] = speeding_cfg
+                    event_cfg = wizard_event_config(events, old_conf)
                     if event_cfg:
                         configs[ip]["event_config"] = event_cfg
                     if SPEEDING_EVENT in events and old_conf.get("radar_client_id") is not None:
@@ -14463,7 +14484,10 @@ class Camera:
             cv2.polylines(fr, [(np.asarray(self.roi_poly) * scale).astype(np.int32)], True, roi_color, th(2))
         if self.yt_monitor is not None:
             # 격자와 YT 위험구역(5번, 노랑, 차선과 나란한 사변형)·운전자 하차 구역(주황): 반투명으로 칠하고 테두리를 그립니다.
-            yt_draw_zones(fr, self.yt_monitor.snapshot, self.yt_zone_shapes(), scale=scale, ui=ui)
+            snap = self.yt_monitor.snapshot
+            if for_record:
+                snap = {k: v for k, v in snap.items() if k != "grid_view"}   # 선만 그리는 격자는 단말 화면에만(관제 영상은 그대로)
+            yt_draw_zones(fr, snap, self.yt_zone_shapes(), scale=scale, ui=ui)
         for p1, p2 in zip(self.roi_lines[0::2], self.roi_lines[1::2]):
             cv2.line(fr, display_point(*p1), display_point(*p2), (0, 0, 255), th(2))
 
