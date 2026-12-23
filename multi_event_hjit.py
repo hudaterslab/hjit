@@ -8124,6 +8124,26 @@ def _selfcheck_entry_cargo():
         assert [c for _, c, n in s if n >= 10] and all(c == "LOAD" for _, c, n in s if n >= 10), (scene, s)   # 10번 뒤 LOAD
 
 
+def segment_in_polygon(a, b, poly):
+    """선분 a-b에서 다각형 poly 안에 든 부분들 [((x, y), (x, y)), …](오목한 다각형이면 여러 토막)."""
+    (ax, ay), (bx, by) = a, b
+    dx, dy = bx - ax, by - ay
+    pts = [(float(p[0]), float(p[1])) for p in poly]
+    cuts = [0.0, 1.0]
+    for (px, py), (qx, qy) in zip(pts, pts[1:] + pts[:1]):
+        ex, ey = qx - px, qy - py
+        den = dx * ey - dy * ex
+        if abs(den) > 1e-9:
+            s, u = ((px - ax) * ey - (py - ay) * ex) / den, ((px - ax) * dy - (py - ay) * dx) / den
+            if 0.0 < s < 1.0 and 0.0 <= u <= 1.0:
+                cuts.append(s)
+    cuts.sort()
+    contour = np.array(pts, np.float32)
+    at = lambda s: (ax + dx * s, ay + dy * s)
+    return [(at(s), at(e)) for s, e in zip(cuts, cuts[1:])
+            if e - s > 1e-6 and cv2.pointPolygonTest(contour, at((s + e) / 2), False) >= 0]
+
+
 class YTDischargeMonitor:
     """카메라 한 대의 YT 양하 감시 상태(Camera.yt_monitor). 같은 프레임은 한 번만 계산합니다."""
 
@@ -8434,15 +8454,15 @@ class YTDischargeMonitor:
                     self.grid.use_unit_heads(self.snapshot["units"])
                 self.grid.keep_exit_head()
                 self.grid.add_edge_drivers(self.snapshot["units"])
-                self.snapshot["grid"] = dict(self.grid.view or {}, lines=self._grid_lines(), cols=self._grid_cols())
+                self.snapshot["grid"] = dict(self.grid.view or {}, lines=self._grid_lines(roi=roi_poly), cols=self._grid_cols())
                 self.snapshot["grid_zones"] = self.grid.zones(drop)
             elif self.grid is not None and frame_size:
                 # 낙하 창 정보가 없는 프레임(PLC·영상 상태 없음)도 격자 선은 그림(12/10 사용자)
                 self.grid._scale(frame_size)
-                self.snapshot["grid"] = {"lines": self._grid_lines()}
+                self.snapshot["grid"] = {"lines": self._grid_lines(roi=roi_poly)}
             if self.view_grid is not None and frame_size:
                 self.view_grid._scale(frame_size)
-                self.snapshot["grid_view"] = self._grid_lines(self.view_grid)
+                self.snapshot["grid_view"] = self._grid_lines(self.view_grid, roi_poly)
             return self.snapshot
 
     def _plc_state(self, t, plc, lane):
@@ -8475,13 +8495,16 @@ class YTDischargeMonitor:
         g = g or self.grid
         return [((g.X(i, 0), 0.0), (g.X(i, g.H), g.H)) for i in range(g.ncols + 1)] if g.W is not None else []
 
-    def _grid_lines(self, g=None):
-        """화면에 그릴 격자 선(진한 초록): 열 경계 ncols + 1줄(점선 + 가운데 선, 차선 사이 틈의 가운데 선은 뺌), 행 경계 rows − 1줄."""
+    def _grid_lines(self, g=None, roi=None):
+        """화면에 그릴 격자 선(진한 초록): 열 경계 ncols + 1줄(점선 + 가운데 선, 차선 사이 틈의 가운데 선은 뺌), 행 경계 rows − 1줄.
+        차선 사이 틈을 적은 카메라(gaps, 인천)는 작업 차선 ROI 안쪽만 그림(12/23 사용자: 격자가 크레인 구조물 위까지 나감). 판정과는 무관."""
         g = g or self.grid
         if g.W is None:
             return []
         lines = [ln for i, ln in enumerate(self._grid_cols(g)) if i % g.split == 0 or i // g.split not in g.gaps]
         lines += [((g.X(0, r * g.rh()), r * g.rh()), (g.X(g.ncols, r * g.rh()), r * g.rh())) for r in range(1, g.rows)]
+        if g.gaps and roi is not None and len(roi) >= 3:
+            lines = [part for a, b in lines for part in segment_in_polygon(a, b, roi)]
         return lines
 
     def check_grid(self, t, frame):
