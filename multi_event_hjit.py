@@ -5216,7 +5216,8 @@ YT_DEFAULT_CONFIG = {
     # 인천(12/23 사용자 확인)은 바닥이 점선이 아니라 차선마다 실선 두 줄이고 차선 사이에 좁은 틈이 있음: bounds에 실선을 모두 적고
     # (1호기 14줄 = 13칸) "gaps"에 틈인 칸 번호(왼쪽부터 0)를 적음. 틈은 차선으로 안 고르고, 카메라 밀림은 이 실선 전체로 잼.
     # 줄 수는 카메라마다 달라도 됨. gaps가 없으면 평택처럼 점선 칸 모두가 차선.
-    # {"ref_w", "ref_h", "rows", "flip", "offset_px", "bounds": [{"x", "slope"} × 11]}(x = x + slope × (y − ref_h/2), 왼쪽부터)
+    # {"ref_w", "ref_h", "rows", "flip", "offset_px", "bounds": [{"x", "slope", "curve"(없으면 0)} × 11]}
+    # (d = y − ref_h/2일 때 선의 x = x + slope × d + curve × d², 왼쪽부터)
     "vision_grid": None,
     "grid_col_split": 2,         # 흰 점선 칸 하나를 몇 열로 나눌지(12/10 사용자 "20×20": 2 → 20열 반 칸, 1이면 예전 10열)
     # 옆 위험구역: 작업 칸 열 ± 이 열·행 ± 이 행. 12/10 18시 사용자 "위험구역이랑 착지 지역을 따로 가져가지 말자" → 0(HDS 구역 = 작업 칸,
@@ -6535,7 +6536,8 @@ class YTGridZones:
 
     def __init__(self, grid, vision, cfg, name=""):
         # 실제 바닥 흰 점선 11줄(카메라 밀림 확인은 이 선으로). 열 경계는 점선 칸을 grid_col_split개씩 나눈 선(점선 + 가운데 선)
-        self.dash_bounds = [{"x": float(b["x"]), "slope": float(b["slope"])} for b in grid["bounds"]]
+        # curve(없으면 0): 렌즈 때문에 휘어 보이는 선(인천 케빈 카메라, 곧은 선으로는 바깥 차선이 최대 7px 어긋남)
+        self.dash_bounds = [{"x": float(b["x"]), "slope": float(b["slope"]), "curve": float(b.get("curve") or 0.0)} for b in grid["bounds"]]
         if len(self.dash_bounds) < 2 or any(a["x"] >= b["x"] for a, b in zip(self.dash_bounds, self.dash_bounds[1:])):
             raise ValueError(f"vision_grid bounds {len(self.dash_bounds)}개(2개 이상, 왼쪽부터 적어야 함)")
         # 차선 사이 틈인 칸(인천, 실선 바닥): 차선으로 고르는 칸(lane_cells)에서 뺌. 있으면 카메라 밀림을 점선 조각 대신 실선 전체로 잼(_solid_shift)
@@ -6544,7 +6546,8 @@ class YTGridZones:
         if not self.lane_cells:
             raise ValueError("vision_grid gaps가 모든 칸이라 차선이 없음")
         split = max(1, int(cfg.get("grid_col_split", 2) or 1))
-        self.bounds = [{"x": a["x"] + (b["x"] - a["x"]) * k / split, "slope": a["slope"] + (b["slope"] - a["slope"]) * k / split}
+        self.bounds = [{"x": a["x"] + (b["x"] - a["x"]) * k / split, "slope": a["slope"] + (b["slope"] - a["slope"]) * k / split,
+                        "curve": a["curve"] + (b["curve"] - a["curve"]) * k / split}
                        for a, b in zip(self.dash_bounds, self.dash_bounds[1:]) for k in range(split)] + [self.dash_bounds[-1]]
         self.ncols = len(self.bounds) - 1
         self.split = split
@@ -6601,9 +6604,13 @@ class YTGridZones:
             self.W, self.H = float(frame_size[0]), float(frame_size[1])
             self.sx, self.sy = self.W / self.ref_w, self.H / self.ref_h
 
+    def _bx(self, b, y):
+        """선 b의 x(ref px, 카메라 밀림을 더함). y는 ref px(숫자나 배열)."""
+        d = y - self.ref_h / 2
+        return b["x"] + self.offset + b["slope"] * d + b["curve"] * d * d
+
     def X(self, i, y):
-        b = self.bounds[i]
-        return self.sx * (b["x"] + self.offset + b["slope"] * (y / self.sy - self.ref_h / 2))
+        return self.sx * self._bx(self.bounds[i], y / self.sy)
 
     def rh(self):
         return self.H / self.rows
@@ -7790,7 +7797,7 @@ class YTGridZones:
         for i in range(1, n):
             if 25 <= st[i][3] <= 220 and 3 <= st[i][2] <= 22 and st[i][3] >= 3 * st[i][2]:
                 x, y = cen[i]
-                dd = [x - (b["x"] + self.offset + b["slope"] * (y - self.ref_h / 2)) for b in self.dash_bounds[1:-1]]
+                dd = [x - self._bx(b, y) for b in self.dash_bounds[1:-1]]
                 j = int(np.argmin(np.abs(dd)))
                 if abs(dd[j]) <= 25:
                     dxs.append(dd[j])
@@ -7808,7 +7815,7 @@ class YTGridZones:
         white = ((th > 12) & (cv2.cvtColor(small, cv2.COLOR_BGR2HSV)[..., 1] < 90)).astype(np.uint8)
         white = cv2.dilate(white, np.ones((1, 3), np.uint8))
         ys = np.arange(int(h * 0.24), int(h * 0.98), 4)
-        xs = np.concatenate([b["x"] + self.offset + b["slope"] * (ys - self.ref_h / 2) for b in self.dash_bounds])
+        xs = np.concatenate([self._bx(b, ys) for b in self.dash_bounds])
         yy = np.tile(ys, len(self.dash_bounds))
         shifts = np.arange(-45, 46)
         rate = np.array([white[yy, np.clip(np.round(xs + d).astype(int), 0, w - 1)].mean() for d in shifts])
@@ -8491,9 +8498,12 @@ class YTDischargeMonitor:
         return {"state": st, "lane": lane, "grab": locked, "s": None, "approach": H >= pd.get("approach_h", pd.get("hds_lock_h", 2000))}
 
     def _grid_cols(self, g=None):
-        """격자 열 경계 선 ncols + 1줄(번호 = 열 번호. 작업 칸을 칠할 때 씀)."""
+        """격자 열 경계 선 ncols + 1줄의 점(위 → 아래, 곧은 선은 양 끝, 휜 선은 행마다. 번호 = 열 번호. 작업 칸을 칠할 때 씀)."""
         g = g or self.grid
-        return [((g.X(i, 0), 0.0), (g.X(i, g.H), g.H)) for i in range(g.ncols + 1)] if g.W is not None else []
+        if g.W is None:
+            return []
+        ys = [r * g.rh() for r in range(g.rows)] if any(b["curve"] for b in g.bounds) else [0.0]
+        return [tuple((g.X(i, y), y) for y in ys + [g.H]) for i in range(g.ncols + 1)]
 
     def _grid_lines(self, g=None, roi=None):
         """화면에 그릴 격자 선(진한 초록): 열 경계 ncols + 1줄(점선 + 가운데 선, 차선 사이 틈의 가운데 선은 뺌), 행 경계 rows − 1줄.
@@ -8501,7 +8511,8 @@ class YTDischargeMonitor:
         g = g or self.grid
         if g.W is None:
             return []
-        lines = [ln for i, ln in enumerate(self._grid_cols(g)) if i % g.split == 0 or i // g.split not in g.gaps]
+        lines = [part for i, col in enumerate(self._grid_cols(g)) if i % g.split == 0 or i // g.split not in g.gaps
+                 for part in zip(col, col[1:])]
         lines += [((g.X(0, r * g.rh()), r * g.rh()), (g.X(g.ncols, r * g.rh()), r * g.rh())) for r in range(1, g.rows)]
         if g.gaps and roi is not None and len(roi) >= 3:
             lines = [part for a, b in lines for part in segment_in_polygon(a, b, roi)]
@@ -9473,12 +9484,11 @@ def yt_draw_zones(image, snapshot, shapes, scale=(1.0, 1.0), ui=1.0):
         # 작업 칸 빨강은 위험구역(노랑 D)과 다를 때만 따로 칠함. 같으면(12/10 하나로 합침) 노랑 하나만 보이게(겹쳐 칠하면 노랑이 묻혀 안 보였음)
         if grid.get("hds_on") and grid.get("W") and grid.get("W") != grid.get("D") and cols:
             c0, c1, r0, r1 = grid["W"]
-            hh = cols[0][1][1]
+            hh = cols[0][-1][1]
             y0, y1 = r0 * hh / 20.0, (r1 + 1) * hh / 20.0
 
             def xl(i, y):
-                (ax, ay), (bx, by) = cols[i]
-                return ax + (bx - ax) * (y - ay) / max(1.0, by - ay)
+                return float(np.interp(y, [p[1] for p in cols[i]], [p[0] for p in cols[i]]))
             poly = np.array([pt(xl(c0, y0), y0), pt(xl(c1 + 1, y0), y0), pt(xl(c1 + 1, y1), y1), pt(xl(c0, y1), y1)], np.int32)
             layer = image.copy()
             cv2.fillPoly(layer, [poly], (40, 40, 235))
