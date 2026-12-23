@@ -5206,8 +5206,9 @@ YT_DEFAULT_CONFIG = {
     "hds_side_lanes": 0.5,
     # 격자 구역(12/09 사용자 설계·판독, YTGridZones): 카메라별 바닥 흰 점선 10칸을 grid_col_split개씩 나눈 열 × 화면 20행.
     # vision_map과 같이 있어야 씀. vision_grid에는 실제 흰 점선 11줄만 적음(나눈 선은 코드가 칸 가운데에 그음).
-    # 인천(12/23)은 바닥이 점선이 아니라 차선마다 실선 두 줄이라 bounds에 차선 경계(옆 차선과의 틈 가운데)를 적음: 한 칸 = 차선 하나.
-    # 줄 수는 카메라마다 달라도 됨(1호기는 차선 6개라 7줄). "marks": [{"x", "slope"}]에 실제 실선을 적으면 카메라 밀림을 그 선으로 잼.
+    # 인천(12/23 사용자 확인)은 바닥이 점선이 아니라 차선마다 실선 두 줄이고 차선 사이에 좁은 틈이 있음: bounds에 실선을 모두 적고
+    # (1호기 14줄 = 13칸) "gaps"에 틈인 칸 번호(왼쪽부터 0)를 적음. 틈은 차선으로 안 고르고, 카메라 밀림은 이 실선 전체로 잼.
+    # 줄 수는 카메라마다 달라도 됨. gaps가 없으면 평택처럼 점선 칸 모두가 차선.
     # {"ref_w", "ref_h", "rows", "flip", "offset_px", "bounds": [{"x", "slope"} × 11]}(x = x + slope × (y − ref_h/2), 왼쪽부터)
     "vision_grid": None,
     "grid_col_split": 2,         # 흰 점선 칸 하나를 몇 열로 나눌지(12/10 사용자 "20×20": 2 → 20열 반 칸, 1이면 예전 10열)
@@ -6530,8 +6531,11 @@ class YTGridZones:
         self.dash_bounds = [{"x": float(b["x"]), "slope": float(b["slope"])} for b in grid["bounds"]]
         if len(self.dash_bounds) < 2 or any(a["x"] >= b["x"] for a, b in zip(self.dash_bounds, self.dash_bounds[1:])):
             raise ValueError(f"vision_grid bounds {len(self.dash_bounds)}개(2개 이상, 왼쪽부터 적어야 함)")
-        # 바닥이 실선인 카메라(인천)의 실제 선: 있으면 카메라 밀림을 점선 조각 대신 이 선 전체를 맞춰 잼(_solid_shift)
-        self.marks = [(float(b["x"]), float(b["slope"])) for b in grid.get("marks") or []]
+        # 차선 사이 틈인 칸(인천, 실선 바닥): 차선으로 고르는 칸(lane_cells)에서 뺌. 있으면 카메라 밀림을 점선 조각 대신 실선 전체로 잼(_solid_shift)
+        self.gaps = {int(k) for k in grid.get("gaps") or []}
+        self.lane_cells = [(k, k + 1) for k in range(len(self.dash_bounds) - 1) if k not in self.gaps]
+        if not self.lane_cells:
+            raise ValueError("vision_grid gaps가 모든 칸이라 차선이 없음")
         split = max(1, int(cfg.get("grid_col_split", 2) or 1))
         self.bounds = [{"x": a["x"] + (b["x"] - a["x"]) * k / split, "slope": a["slope"] + (b["slope"] - a["slope"]) * k / split}
                        for a, b in zip(self.dash_bounds, self.dash_bounds[1:]) for k in range(split)] + [self.dash_bounds[-1]]
@@ -6671,7 +6675,7 @@ class YTGridZones:
         plc_drop head_end가 top이면 위 끝)이 그 y에서 기울어진 격자선 X(i, y)로 든 격자 차선(vision_grid lanes, 없으면 점선 한 칸)의
         열 "c0-c1" = PLC 방식 차선 키(영상 지도와 무관, _lane_land가 받음). 없으면 None. 영상 방식은 _band 그대로."""
         fx, fy = self._foot(box)
-        spans = self.lanes or [(k, k + 1) for k in range(len(self.dash_bounds) - 1)]
+        spans = self.lanes or self.lane_cells
         gl = next(((a * self.split, e * self.split - 1) for a, e in spans
                    if self.X(a * self.split, fy) <= fx <= self.X(e * self.split, fy)), None)
         return gl and f"{gl[0]}-{gl[1]}"
@@ -7606,7 +7610,7 @@ class YTGridZones:
         차폭 2칸인데 4칸으로 잡음"), 밀리지 않는 쪽 상자 끝(땅에 닿은 차 옆면)에서 점선 칸 폭 0.3만큼 들어간 점이 든 차선을 고릅니다.
         밀리는 쪽을 모르면(self.lean 0) 상자와 가장 많이 겹친 차선."""
         y = (box[1] + box[3]) / 2.0
-        spans = (None if cells else self.lanes) or [(k, k + 1) for k in range(len(self.dash_bounds) - 1)]
+        spans = (None if cells else self.lanes) or self.lane_cells
         xs = [(self.X(a * self.split, y), self.X(b * self.split, y), a, b) for a, b in spans]
         if self.lean:
             g = float(np.median([(xb - xa) / (b - a) for xa, xb, a, b in xs]))
@@ -7674,7 +7678,7 @@ class YTGridZones:
         차이가 좁은 폭의 절반(과 점선 한 칸 폭의 절반) 안이고 세로 틈이 좁은 폭의 0.3 안일 때만 붙임. 216 12/19 실측은 옆선 19px·틈 23px(0.2배)까지이고,
         _yt_groups처럼 틈을 폭 하나까지 두면 기울어 겹쳐 보이는 옆 차선 YT나 줄 선 앞 YT가 붙어 그 사이 사람을 놓침."""
         box, rest = list(box), list(rest)
-        g = float(np.median([self.X(i + self.split, box[1]) - self.X(i, box[1]) for i in range(0, self.ncols, self.split)]))
+        g = float(np.median([self.X(b * self.split, box[1]) - self.X(a * self.split, box[1]) for a, b in self.lane_cells]))
         while True:
             for b in rest:
                 w = min(box[2] - box[0], b[2] - b[0])
@@ -7764,7 +7768,7 @@ class YTGridZones:
         self._scale((frame.shape[1], frame.shape[0]))
         try:
             small = frame if (self.sx, self.sy) == (1.0, 1.0) else cv2.resize(frame, (int(self.ref_w), int(self.ref_h)))
-            if self.marks:
+            if self.gaps:
                 dx = self._solid_shift(small)
                 if dx is not None:
                     self._apply_drift(dx)
@@ -7788,7 +7792,7 @@ class YTGridZones:
         self._apply_drift(float(np.median(dxs)))
 
     def _solid_shift(self, small):
-        """실선 바닥(인천 vision_grid marks)의 가로 밀림(ref px, 지금 격자 자리 기준). 선 전체를 -45~45px 옮겨 보며 가늘고 흰 줄과 가장 많이
+        """실선 바닥(인천 vision_grid gaps)의 가로 밀림(ref px, 지금 격자 자리 기준). 선 전체를 -45~45px 옮겨 보며 가늘고 흰 줄과 가장 많이
         겹치는 자리를 고릅니다. 선이 두 줄씩(간격 약 23px) 붙어 있어 선마다 가까운 줄을 찾으면 옆 줄에 붙으므로 한꺼번에 맞춥니다.
         겹친 비율이 0.25보다 낮거나(밤·비·차에 가림) 6px 넘게 떨어진 다른 자리보다 1.25배 넘게 좋지 않으면 None(이번에는 안 잼)."""
         h, w = small.shape[:2]
@@ -7797,8 +7801,8 @@ class YTGridZones:
         white = ((th > 12) & (cv2.cvtColor(small, cv2.COLOR_BGR2HSV)[..., 1] < 90)).astype(np.uint8)
         white = cv2.dilate(white, np.ones((1, 3), np.uint8))
         ys = np.arange(int(h * 0.24), int(h * 0.98), 4)
-        xs = np.concatenate([x + self.offset + s * (ys - self.ref_h / 2) for x, s in self.marks])
-        yy = np.tile(ys, len(self.marks))
+        xs = np.concatenate([b["x"] + self.offset + b["slope"] * (ys - self.ref_h / 2) for b in self.dash_bounds])
+        yy = np.tile(ys, len(self.dash_bounds))
         shifts = np.arange(-45, 46)
         rate = np.array([white[yy, np.clip(np.round(xs + d).astype(int), 0, w - 1)].mean() for d in shifts])
         k = int(np.argmax(rate))
@@ -8453,7 +8457,7 @@ class YTDischargeMonitor:
         g = self.grid
         if g.W is None:
             return []
-        lines = [((g.X(i, 0), 0.0), (g.X(i, g.H), g.H)) for i in range(g.ncols + 1)]
+        lines = [((g.X(i, 0), 0.0), (g.X(i, g.H), g.H)) for i in range(g.ncols + 1) if i % g.split == 0 or i // g.split not in g.gaps]
         lines += [((g.X(0, r * g.rh()), r * g.rh()), (g.X(g.ncols, r * g.rh()), r * g.rh())) for r in range(1, g.rows)]
         return lines
 
