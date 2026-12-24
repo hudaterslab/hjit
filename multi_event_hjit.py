@@ -4740,6 +4740,7 @@ class ApronHatchTransfer:
     MISS_SEC = 1.0
     INPUT_TIMEOUT_SEC = 2.0
     EMPTY_SEC = 1.0
+    PUT_BACK_SEC = 3.0   # 들었던 해치를 제자리에 다시 놓았는지 확인하는 시간
     RISE_SEC = 0.5
     RISE_RATIO = 1.15
     HATCH_TOL = 0.03
@@ -4885,6 +4886,15 @@ class ApronHatchTransfer:
                 self.base = self.hold = None
                 return boxes[self.tid]
         if now - self.last_seen > self.MISS_SEC:
+            # 차선을 지나는 중에 1초 넘게 놓친 해치는 스프레더 아래에 새로 잡힌 한 장으로 이어 봅니다(안 그러면 끝나도 안 꺼짐).
+            if self.crossed and not self.landed_side and sp is not None:
+                to_land = self.state == self.TO_LAND
+                under = [tid for tid, b in boxes.items() if tid not in self.other_tids and _yt_point_in_box(_yt_center(sp), b)
+                         and (self._cx(b) < contour[:, 0].max() if to_land else self._cx(b) > contour[:, 0].min())]
+                if len(under) == 1:
+                    self.tid = under[0]
+                    self.base = self.hold = None
+                    return boxes[self.tid]
             return None
         prev = self.last_box
         matches = []
@@ -4989,6 +4999,15 @@ class ApronHatchTransfer:
             self.last_box, self.last_seen = box, now
             self.other_tids = set(boxes) - {self.tid}
             self._measure(sp, box)
+        # 살짝 들었다가 제자리에 다시 놓은 해치: 해치는 마지막 자리에 보이는데 빈 스프레더만 차선에 3초 있으면 끕니다.
+        # 해치가 안 보이거나 스프레더에 닿아 있으면(매달림) 끄지 않습니다.
+        if not self.landed_side:
+            apart = (inside and any(calculate_iou(b, self.last_box) >= 0.5 for b in boxes.values())
+                     and not any(_yt_boxes_touch(sp, b) for b in boxes.values()))
+            if self._held(now, apart if sp is not None and boxes else None, self.PUT_BACK_SEC):
+                self._set(self.IDLE, "해치 제자리·빈 스프레더 Apron 3초")
+                return
+        if box is not None:
             if box_overlaps_polygon(box, contour):
                 self.crossed = True
                 self.landed_side = False
