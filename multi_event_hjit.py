@@ -573,9 +573,10 @@ def load_system_config():
         # max_parallel 1: 여러 대가 같이 이벤트를 내도 변환은 한 번에 하나.
         # max_kbps: 비트레이트 상한(0 = 없음). 관제 서버는 21MB 영상을 413(너무 큼)으로 거절합니다(17MB는 통과).
         # 2000이면 60초 영상이 약 15MB를 넘지 않고, 단순한 화면은 상한에 닿지 않아 그대로입니다.
-        # save_original: 과속 외 이벤트도 관제용 영상과 별개로 표시 없는 원본을 단말기에 보관합니다.
+        # 과속 외 이벤트의 표시 없는 원본(save_original)과 .infer.jsonl은 앞 analysis_pre_sec부터 남깁니다.
+        # 관제 MP4는 앞 REC_PRE_SEC만 사용하고, 뒤 구간은 양쪽 모두 REC_POST_SEC입니다.
         "video_record": {"codec": "h264", "preset": "ultrafast", "crf": 26, "max_parallel": 1, "max_kbps": 2000,
-                         "save_original": True},
+                         "save_original": True, "analysis_pre_sec": 120},
         # 화면(GUI) 모드를 설정으로 켭니다(--gui와 같음). display ":0"(12/10 사용자: 기본 GUI)이면 서비스(ExecStart, 고치려면
         # sudo)를 그대로 두고 그 화면에 Monitor 창을 띄웁니다. 그 화면에 못 붙으면 화면 없이 돕니다. 비우면 꺼짐(11/29).
         # xauthority가 비면 ~/.Xauthority.
@@ -2718,6 +2719,11 @@ def record_frame_from_display(display_fr, size):
     return display_fr
 
 
+def analysis_pre_sec():
+    """분석 구간은 관제 영상 전체를 포함합니다. 과속 원본은 기존 레이더·번호판 전용 구간을 씁니다."""
+    return max(float(SYS_CFG["REC_PRE_SEC"]), float(SYS_CFG["video_record"]["analysis_pre_sec"]))
+
+
 class VideoRecorder:
     """이벤트 영상 녹화기(카메라마다 하나).
 
@@ -2734,6 +2740,10 @@ class VideoRecorder:
         self.post_sec = float(SYS_CFG["REC_POST_SEC"])
         # 최근 화면은 앞 pre_sec(+2초 여유)만큼만 시각 기준으로 남깁니다. 초당 15장으로 쳐도 넘지 않게 개수 상한도 둡니다.
         self.buffer = deque(maxlen=int(15 * (self.pre_sec + 2.0)))
+        # 원본은 PacketRing에 압축된 채 남습니다. 추가 90초는 화면을 복사하지 않고 추론 기록만 보관합니다.
+        self.analysis_pre = analysis_pre_sec()
+        self.infer_history = deque(maxlen=math.ceil(max(15, float(SYS_CFG["system_performance"]["target_fps"]))
+                                                   * (self.analysis_pre + 2.0)))
         self.write_queue = queue.Queue()
         self.dropped = 0   # 녹화 대기열이 MAX_QUEUED_FRAMES를 넘어 버린 화면 수(풀리면 로그 남기고 0)
         self.lock = threading.Lock()
@@ -2746,12 +2756,16 @@ class VideoRecorder:
 
     def update(self, frame, infer_meta=None, timestamp=None):
         if frame is None: return
-        ts = timestamp or time.time()
+        ts = time.time() if timestamp is None else timestamp
         item = (frame.copy(), infer_meta, ts)
         with self.lock:
             self.buffer.append(item)
             while self.buffer and self.buffer[0][2] < ts - self.pre_sec - 2.0:
                 self.buffer.popleft()
+            if self.analysis_pre > self.pre_sec and infer_meta is not None and infer_meta.get("events") != [SPEEDING_EVENT]:
+                self.infer_history.append((ts, infer_meta))
+            while self.infer_history and self.infer_history[0][0] < ts - self.analysis_pre - 2.0:
+                self.infer_history.popleft()
             if not self.clips:
                 return
             # 이벤트 뒤 post_sec가 지난 구간은 닫고(이 화면은 넣지 않음), 아직 열린 구간이 있으면 이 화면을 녹화합니다.
@@ -2778,6 +2792,11 @@ class VideoRecorder:
                 "end": now + self.post_sec, "fps": 3.0}
         with self.lock:
             pre_frames = [item for item in self.buffer if item[2] >= clip["start"]]
+            if event_name != SPEEDING_EVENT and self.infer_history:
+                # 관제 화면과 짝이 있는 행은 _write_entry에서 한 번만 씁니다. 겹치는 이벤트도 각자 자릅니다.
+                first_video_ts = pre_frames[0][2] if pre_frames else now
+                clip["past_infer"] = [(ts, rec) for ts, rec in self.infer_history
+                                      if now - self.analysis_pre <= ts < first_video_ts]
             self.clips.append(clip)
             self.write_queue.put(("__clip_start__", clip, pre_frames))
         logger.info(f" [녹화시작] {self.ip} - {event_name} (이벤트 앞 {self.pre_sec:g}초·뒤 {self.post_sec:g}초, "
@@ -2863,10 +2882,34 @@ class VideoRecorder:
         state = {"clip": clip, "fpath": stem + ".mp4", "raw": stem + ".mp4v.mp4", "size": (w, h),
                  "infer_log_path": stem + ".infer.jsonl", "meta_path": stem + ".meta.json",
                  "frames": 0, "first_ts": None, "last_ts": None, "infer_log": None, "ts": [],
+                 "infer_frames": 0, "infer_first": None, "infer_last": None,
                  "writer": cv2.VideoWriter(stem + ".mp4v.mp4", cv2.VideoWriter_fourcc(*'mp4v'), fps, (w, h))}
-        try: state["infer_log"] = open(state["infer_log_path"], 'w', encoding='utf-8')
-        except Exception: pass
+        try:
+            state["infer_log"] = open(state["infer_log_path"], 'w', encoding='utf-8')
+        except OSError as e:
+            logger.error(f"[VIDEO] 추론 기록 열기 실패 {state['infer_log_path']}: {e}")
+        for ts, rec in clip.pop("past_infer", ()):
+            self._write_inference(state, rec, ts, None)
         return state
+
+    @staticmethod
+    def _write_inference(state, infer_meta, ts, video_index):
+        """관제 영상보다 앞선 행의 video_frame_index는 null. 원본 대조에는 frame_timing의 PTS를 씁니다."""
+        if not state["infer_log"] or infer_meta is None:
+            return
+        record = dict(infer_meta, video_frame_index=video_index)
+        if state["clip"]["event"] != SPEEDING_EVENT:
+            record.update(infer_frame_index=state["infer_frames"],
+                          event_offset_sec=round(ts - state["clip"]["time"], 4))
+        try:
+            state["infer_log"].write(json.dumps(to_json_safe(record), ensure_ascii=False) + "\n")
+        except (OSError, TypeError, ValueError) as e:
+            logger.error(f"[VIDEO] 추론 기록 저장 실패 {state['infer_log_path']} fid={record.get('fid')}: {e}")
+            return
+        if not state["infer_frames"]:
+            state["infer_first"] = ts
+        state["infer_last"] = ts
+        state["infer_frames"] += 1
 
     def _write_entry(self, entry, item):
         """구간에 화면 한 장을 씁니다. 파일은 첫 화면이 올 때 엽니다."""
@@ -2874,12 +2917,7 @@ class VideoRecorder:
         if entry["state"] is None:
             entry["state"] = self._open_clip(entry["clip"], frame, entry["fps"])
         state = entry["state"]
-        if state["infer_log"] and infer_meta is not None:
-            try:
-                log_record = dict(infer_meta)
-                log_record["video_frame_index"] = state["frames"]
-                state["infer_log"].write(json.dumps(to_json_safe(log_record), ensure_ascii=False) + "\n")
-            except Exception: pass
+        self._write_inference(state, infer_meta, ts, state["frames"])
         state["writer"].write(frame)
         state["frames"] += 1
         state["ts"].append(ts)
@@ -2916,6 +2954,10 @@ class VideoRecorder:
             if isinstance(meta, dict):
                 meta.update({"video_path": state["fpath"], "infer_log_path": state["infer_log_path"],
                              "recorded_fps": round(fps, 3), "video_frames": frames, "video_codec": codec})
+                if state["infer_frames"] and clip["event"] != SPEEDING_EVENT:
+                    meta.update(infer_frames=state["infer_frames"],
+                                infer_pre_sec=round(max(0., clip["time"] - state["infer_first"]), 3),
+                                infer_post_sec=round(max(0., state["infer_last"] - clip["time"]), 3))
                 try:
                     with open(state["meta_path"], 'w', encoding='utf-8') as f_meta:
                         json.dump(to_json_safe(meta), f_meta, indent=4, ensure_ascii=False)
@@ -10539,7 +10581,7 @@ class FullResExtractor:
             meta["transport"] = "gstreamer"
 
         if video_only:
-            # 관제 영상과 같은 전후 구간을 키프레임 단위로 보관합니다. 번호판 인식이나 업로드는 하지 않습니다.
+            # 단말 분석용 구간을 키프레임 단위로 보관합니다. 번호판 인식이나 업로드는 하지 않습니다.
             complete = complete and segs[0][1] <= t0 and not overwritten
             meta.update(status="ok" if complete else "partial", complete=complete, video_only=True)
             self._write_meta(out_dir, meta)
@@ -10917,7 +10959,7 @@ def request_original_video(cam, event_name, event_id, event_fid, bbox, inference
         logger.warning(f"[ORIGINAL] 원본 PTS 또는 임시 저장소가 없습니다. event_id={event_id} fid={event_fid}")
         return None
     pts = float(meta["pts"])
-    pre, post = float(SYS_CFG["REC_PRE_SEC"]), float(SYS_CFG["REC_POST_SEC"])
+    pre, post = analysis_pre_sec(), float(SYS_CFG["REC_POST_SEC"])
     w, h = meta["source_shape"]
     out_dir = fullres_out_dir(cam, event_name, event_id)
     job = {
@@ -13198,7 +13240,7 @@ class PacketFrameReader(FrameReader):
     _SPEED_READER = False
     _FFMPEG_RETRY_SEC = 60.0
 
-    def __init__(self, url, ip, max_fps=None, source_max_width=720, inference_size=None):
+    def __init__(self, url, ip, max_fps=None, source_max_width=720, inference_size=None, *, mixed_events=False):
         if self._SPEED_READER and inference_size is None:
             inference_size = (640, 640)
         super().__init__(url, ip, max_fps=max_fps, source_max_width=source_max_width,
@@ -13207,7 +13249,9 @@ class PacketFrameReader(FrameReader):
         save_original = SYS_CFG["video_record"]["save_original"]
         if save_original:
             # 일반 이벤트는 뒤 구간까지 다 받은 뒤 앞 구간을 복사합니다. 과속과 겸용이면 더 긴 쪽을 씁니다.
-            keep = float(SYS_CFG["REC_PRE_SEC"]) + float(SYS_CFG["REC_POST_SEC"]) + 15.0
+            # 과속 전용 카메라는 기존 번호판 구간과 메모리 사용량을 유지합니다.
+            pre = float(SYS_CFG["REC_PRE_SEC"]) if self._SPEED_READER and not mixed_events else analysis_pre_sec()
+            keep = pre + float(SYS_CFG["REC_POST_SEC"]) + 15.0
             fullres_cfg = dict(fullres_cfg, ring_sec=max(keep, float(fullres_cfg["ring_sec"])) if self._SPEED_READER else keep)
         save_plates = self._SPEED_READER and fullres_cfg["enabled"]
         self.packet_ring = PacketRing(ip, fullres_cfg) if save_original or save_plates else None
@@ -13815,7 +13859,8 @@ class Camera:
                 self._clear_apron_alarms()
             reader_cls, max_fps, max_width = self._reader_spec()
             if (type(self.reader) is not reader_cls or self.reader.max_fps != max_fps
-                    or self.reader.source_max_width != max_width):
+                    or self.reader.source_max_width != max_width
+                    or (reader_cls is SpeedFrameReader and (len(old_events) > 1) != (len(self.events) > 1))):
                 # 이벤트가 바뀌어 수신 방식(수신기 종류, 초당 장수, 원본 폭)이 달라지면 수신기를 다시 만듭니다.
                 # 예: 카메라에 과속이 더해지면 과속 수신기(SpeedFrameReader)로 모든 프레임을 받습니다.
                 self.reader.running = False
@@ -13961,8 +14006,9 @@ class Camera:
     def _make_reader(self):
         url = self.conf.get('url', '')
         reader_cls, max_fps, max_width = self._reader_spec()
+        options = {"mixed_events": len(self.events) > 1} if reader_cls is SpeedFrameReader else {}
         reader = reader_cls(url, self.ip, max_fps=max_fps, source_max_width=max_width,
-                            inference_size=self._reader_inference_size)
+                            inference_size=self._reader_inference_size, **options)
         if isinstance(reader, PacketFrameReader):
             # 과속과 일반 이벤트가 같이 있는 카메라는 두 녹화 구간을 모두 보호합니다.
             reader.capture_in_progress = lambda: bool(self.plr_follow or self.recorder.clips)
@@ -14171,7 +14217,7 @@ class Camera:
                 }
                 for ev in (new_events or [])
             ],
-            # YT 양하 감시 상태(정차 초·감시 여부·적재영역·하락 예측·이탈 시간)를 프레임마다 남겨 이벤트 앞뒤 1분을 숫자로
+            # YT 양하 감시 상태(정차 초·감시 여부·적재영역·하락 예측·이탈 시간)를 프레임마다 남겨 분석 구간을 숫자로
             # 다시 볼 수 있게 합니다(그 이벤트가 없는 카메라는 없음).
             **({"yt": to_json_safe(self.yt_monitor.snapshot)} if self.yt_monitor is not None else {}),
             **({"crane": dict(PLC_CPS_LATEST["crane"])}
