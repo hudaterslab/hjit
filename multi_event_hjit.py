@@ -5040,7 +5040,7 @@ def yt_topdown_rows(rows):
 #   스프레더 결착 컨테이너 인식·규격(20ft/40ft) → 적재영역(빨강) 설정 →
 #   하락 예측 지점이 적재영역을 벗어난 상태가 5초 이상 → yt_head_crush (4번, 관제 11)
 #   감시 중 빈 샤시로 만든 위험구역(노랑)에 작업자 → yt_zone_person (5번, 관제 10)
-# ROI: 4번은 작업 차선(초록, 카메라 roi_poly_norm, 선택 = 그 안의 YT만 감시).
+# YT 헤드압착과 HDS 자동 경보는 작업장 ROI가 있으면 일반·그랩 스프레더 상자가 닿아야 합니다.
 #      5번 위험구역(노랑)은 그리지 않습니다. 감시가 시작되면 빈 샤시 박스로 자동으로 만듭니다(yt_danger_zone).
 # 통합본 연결:
 #   - 모델·추적: topdown 엔진과 추적기(Camera.trk_topdown)를 같이 씁니다(NPU 메모리 추가 없음).
@@ -5342,7 +5342,7 @@ YT_DEFAULT_CONFIG = {
     # (머무름·제자리 빼기 기준도 같음). 0이면 끔. 현장 보정 전 처음 값이고, 사람 진입(yt_zone_person) 설정에 적습니다.
     "driver_zone_ratio": 1.0,
     "driver_zone_len_ratio": 1.5,   # 하차 구역을 헤드 앞뒤로 헤드 길이의 이만큼씩 더 넓힘(0 = 예전처럼 헤드 옆만)
-    # 작업 차선 ROI(초록, 카메라 roi_poly_norm)가 있으면 그 안에 중심이 있는 YT만 감시합니다. 없으면 화면 전체입니다.
+    # 작업장 ROI가 있으면 YT와 사람은 중심점, 일반·그랩 스프레더는 상자 접촉으로 봅니다. 없으면 화면 전체입니다.
     "use_roi": True,
     # 헤드만 보이고 샤시가 안 보인 YT는 헤드 뒤(헤드가 움직여 온 쪽)에 가상 샤시를 두고 감시합니다(11/28).
     # 헤드+샤시 짝을 볼 때마다 차선 방향·샤시 길이(반 샤시는 상자 2배)·폭·헤드와의 간격을 그 짝으로 바꾸고, 아래는 짝을 보기
@@ -5413,17 +5413,6 @@ def _yt_intersection(a, b):
     return _yt_box_area([max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])])
 
 
-def yt_roi_sides(poly, y):
-    """ROI 다각형의 높이 y에서 왼쪽·오른쪽 선 x. y가 다각형 위아래를 벗어나면 가장 가까운 끝에서 잽니다."""
-    ys = [p[1] for p in poly]
-    y = min(max(y, min(ys)), max(ys))
-    xs = []
-    for (x1, y1), (x2, y2) in zip(poly, poly[1:] + poly[:1]):
-        if min(y1, y2) <= y <= max(y1, y2):
-            xs += [x1, x2] if y1 == y2 else [x1 + (x2 - x1) * (y - y1) / (y2 - y1)]
-    return min(xs), max(xs)
-
-
 def _yt_center(box):
     return ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
 
@@ -5482,11 +5471,22 @@ def yt_vision_zone_ratio(cfg, lane_px, length):
     return float(cfg["danger_zone_width_ratio"])
 
 
-def yt_lane_polygon(box, lane_dir):
+def _yt_band_polygon(band, y1, y2):
+    """좌우 격자선을 원래 구역의 세로 범위로 자릅니다. 왼쪽 위부터 시계 방향으로 점을 반환합니다."""
+    ys, left, right = zip(*band)
+    rows = [y1] + [y for y in ys if y1 < y < y2] + [y2]
+    a = list(zip(np.interp(rows, ys, left).tolist(), rows))
+    b = list(zip(np.interp(rows, ys, right).tolist(), rows))
+    return [a[0], *b, *reversed(a[1:])]
+
+
+def yt_lane_polygon(box, lane_dir, band=None):
     """상자 [x1, y1, x2, y2]를 차선 방향(lane_dir, YTDischargeMonitor가 YT 진행으로 잡은 단위 벡터)으로 기울인 평행사변형
     네 점(왼쪽 위부터 시계 방향). 가운데·차선 방향 길이·가로지르는 폭은 상자 그대로이고, 긴 변이 차선과 나란합니다.
-    lane_dir이 None이면 상자 네 꼭짓점입니다."""
+    격자가 있으면 상자의 세로 범위만 유지하고 양옆은 화면에 그린 격자선(band)을 따릅니다."""
     x1, y1, x2, y2 = [float(v) for v in box[:4]]
+    if band:
+        return _yt_band_polygon(band, y1, y2)
     if lane_dir is None:
         return [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
     ux, uy = lane_dir
@@ -5498,9 +5498,19 @@ def yt_lane_polygon(box, lane_dir):
 
 
 def _yt_box_touches_polygon(box, poly):
-    """상자와 볼록 다각형(위험구역 네 점)이 겹치면 True."""
+    """사람 상자와 구역이 면적으로 겹치는지 봅니다. 휜 격자는 행별 볼록 사각형으로 나눕니다."""
     rect = np.array([[box[0], box[1]], [box[2], box[1]], [box[2], box[3]], [box[0], box[3]]], np.float32)
-    return cv2.intersectConvexConvex(rect, np.array(poly, np.float32))[0] > 0
+    if len(poly) == 4:
+        return cv2.intersectConvexConvex(rect, np.array(poly, np.float32))[0] > 0
+    # _yt_band_polygon에서 오른쪽 경계는 앞에서부터, 왼쪽 경계는 뒤에서부터 내려갑니다.
+    left = poly[0]
+    for i in range(1, len(poly) // 2):
+        if poly[i][1] < box[3] and poly[i + 1][1] > box[1]:
+            quad = [left, poly[i], poly[i + 1], poly[-i]]
+            if cv2.intersectConvexConvex(rect, np.array(quad, np.float32))[0] > 0:
+                return True
+        left = poly[-i]
+    return False
 
 
 def yt_plc_target(plc, lane, cfg):
@@ -6552,6 +6562,8 @@ class YTGridZones:
                        for a, b in zip(self.dash_bounds, self.dash_bounds[1:]) for k in range(split)] + [self.dash_bounds[-1]]
         self.ncols = len(self.bounds) - 1
         self.split = split
+        # 인천은 차선 사이 틈의 가운데 선을 그리지 않으므로 그 틈 전체가 화면의 한 칸입니다.
+        self.visible_cols = [i for i in range(self.ncols + 1) if i % split == 0 or i // split not in self.gaps]
         # 차선 목록(12/10 사용자 "PLC 방식도 그리드에 맞춰"): 차선마다 점선 번호 쌍 [시작, 끝](차선 = 점선 2칸). 226은 차선 사이에 빈 칸이
         # 있어 카메라마다 적음. PLC 방식 작업 칸(점선 한 칸)을 이 차선 열 안에서 고릅니다(없으면 F가 놓인 점선 한 칸).
         self.lanes = [(int(a), int(b)) for a, b in (grid.get("lanes") or []) if 0 <= int(a) < int(b) < len(self.dash_bounds)]
@@ -6615,6 +6627,15 @@ class YTGridZones:
 
     def rh(self):
         return self.H / self.rows
+
+    def column_ys(self):
+        return [r * self.rh() for r in range(self.rows)] + [self.H] if any(b["curve"] for b in self.bounds) else [0.0, self.H]
+
+    def hds_band(self, c0, c1):
+        """작업 차선(c0~c1열) 좌우에 보이는 격자 한 칸씩. 격자 끝에서 반대편으로 늘리지 않습니다."""
+        left = max((i for i in self.visible_cols if i < c0), default=0)
+        right = min((i for i in self.visible_cols if i > c1 + 1), default=self.ncols)
+        return [(y, self.X(left, y), self.X(right, y)) for y in self.column_ys()]
 
     def cols_of(self, box):
         yc = (box[1] + box[3]) / 2.0
@@ -7754,23 +7775,31 @@ class YTGridZones:
             self.head_mem = None
 
     def zones(self, drop):
-        """사람 진입 판정·화면에 쓰는 구역 [(YT 상태, 네 점)]: 작업+옆 위험구역(HDS 켬 동안), 운전자 하차(hds_kind driver), 차 진행 차로."""
+        """작업·하차·차 진행 차로의 판정과 표시에 같은 다각형을 씁니다."""
         v, out = self.view, []
         if not v:
             return out
+
+        def shape(rng, lane):
+            if not self.gaps:   # 인천 실선 격자 이외에는 기존 열 범위를 유지합니다.
+                return self.quad(*rng)
+            y0, y1 = rng[2] * self.rh(), (rng[3] + 1) * self.rh()
+            return _yt_band_polygon(self.hds_band(*lane[:2]), y0, y1)
+
         box = drop.get("box") or v.get("F")
         if v["hds_on"] and v["D"]:
-            work = self.quad(*v["D"])
+            lane = v.get("W") or v["D"]
+            work = shape(v["D"], lane)
             wait = self.flow is not None and self.sure_t < self.flow[1]   # 이 양하작업을 켠 뒤 확인된 스프레더가 아직 없음: 알람만 미룸
             first = bool(self.cfg.get("grid_driver_hds_first"))
             out.append(({"uid": None, "cycle": drop.get("carry", 0), "chassis_box": box, "plc": None, "grid": "work", "first": first, "wait": wait}, work))
             for rng in v["DRV"]:   # 운전자 하차 칸도 HDS 켬 동안만(12/10 21시 사용자, 19:59 "정차하면 바로"를 되돌림)
                 out.append(({"uid": None, "cycle": drop.get("carry", 0), "chassis_box": box, "plc": None, "hds_kind": "driver",
-                             "grid": "driver", "cut": work if first else None, "wait": wait}, self.quad(*rng)))
+                             "grid": "driver", "cut": work if first else None, "wait": wait}, shape(rng, lane)))
         for tid, rng in v["T"].items():
             q = self.quad(*rng)
             out.append(({"uid": f"T{tid}", "cycle": 0, "chassis_box": [q[0][0], q[0][1], q[2][0], q[2][1]], "plc": None,
-                         "grid": "traffic", "lean": self.lean}, q))
+                         "grid": "traffic", "lean": self.lean}, shape(rng, rng)))
         return out
 
     # ---------- 카메라 밀림 ----------
@@ -7847,7 +7876,7 @@ class YTGridZones:
         """격자와 학습 지도(착지 자리·차선 띠·고정물·세우는 자리)를 ref px dx만큼 같이 옮깁니다."""
         self.offset += dx
         if self.vision is None:
-            return   # 화면에 선만 그리는 격자(view_grid): 옮길 학습 지도가 없음
+            return   # view_grid에는 옮길 학습 지도가 없음
         fx = dx * self.sx
         sh = lambda b: [b[0] + fx, b[1], b[2] + fx, b[3]]
         for ln in self.vision.lanes:
@@ -8167,7 +8196,8 @@ class YTDischargeMonitor:
         self._stats = None      # 10초 동안 topdown에서 본 컨테이너·탱크 수([YT] stats 로그)
         # 가상 샤시 값(virtual_chassis). 헤드+샤시 짝을 볼 때마다 그 짝으로 바꿉니다(_learn_chassis).
         self.hint = dict(self.config["virtual_chassis"])
-        self.spreader_seen = None   # 화면에 스프레더가 마지막으로 보인 시각(영상 방식 위험구역)
+        self.spreader_seen = None   # 작업장 ROI에 닿은 스프레더를 마지막으로 본 시각
+        self.spreader_roi = None
         self.ground_len = None   # 땅 높이 40ft 길이(픽셀): 감시를 켠 컨테이너·빈 샤시 YT에서 배움(spreader_units 땅 자리 계산)
         self.gantry_at = None   # PLC gantry_cmd가 마지막으로 true였던 시각
         self.pass_q, self.pass_first, self.pass_stood = {}, {}, set()   # 빈 샤시 통과: 샤시 추적 번호별 1초 기록·F 아래 처음 본 시각·섰음
@@ -8187,7 +8217,7 @@ class YTDischargeMonitor:
         vmap = self.config.get("vision_map")
         self.vision = VisionCraneState(vmap, self.config, name) if self.config.get("yt_vision_state") and vmap else None
         self.grid = None
-        self.view_grid = None   # 표시용 격자. 단말 화면과 관제 사진·영상에만 그리고 판정에는 쓰지 않습니다.
+        self.view_grid = None   # vision_map이 없어도 격자선으로 YT 작업·하차 구역의 좌우 폭을 정합니다.
         if self.config.get("vision_grid"):
             try:
                 grid = YTGridZones(self.config["vision_grid"], self.vision, self.config, name)
@@ -8195,7 +8225,7 @@ class YTDischargeMonitor:
                     self.grid = grid
                 else:
                     self.view_grid = grid
-                    logger.info(f"[YT GRID] {name} 단말 화면과 관제 사진·영상에 격자 표시(판정에는 안 씀): 차선 {len(grid.lane_cells)}개")
+                    logger.info(f"[YT GRID] {name} 차선 {len(grid.lane_cells)}개, HDS 폭은 작업 차선과 좌우 격자 한 칸씩")
             except (KeyError, TypeError, ValueError) as e:
                 logger.warning(f"[YT] {name} vision_grid를 못 읽어 격자 구역을 안 씀: {e}")
         if self.config.get("yt_vision_state"):
@@ -8245,17 +8275,28 @@ class YTDischargeMonitor:
             t = float(t)
             cfg = self.config
             objects = _yt_parse_tracks(tracks)
+            contour = polygon_contour(roi_poly) if cfg["use_roi"] else None
+            roi = contour.tolist() if contour is not None else None
+            names = yt_spreader_names(cfg)
+            # 배 쪽 일반·그랩 스프레더는 작업장에 상자 끝이라도 닿아야 모든 YT 판정에 넣습니다.
+            # 밖에서 보이면 즉시 해제하고, 아예 검출이 없을 때만 마지막 접촉을 잠시 유지합니다.
+            before = len(objects)
+            if contour is not None:
+                objects = [o for o in objects if o.name not in names or box_overlaps_polygon(o.box, contour)]
+            spreaders = [o for o in objects if o.name in names]
+            if spreaders:
+                self.spreader_seen = t
+            elif len(objects) != before or roi != self.spreader_roi:
+                self.spreader_seen = None
+            self.spreader_roi = roi
+            present = self.spreader_seen is not None and 0 <= t - self.spreader_seen <= cfg["lost_grace_sec"]
+            roi_active = roi is None or present
             heads = [o for o in objects if o.name in cfg["head_classes"]]
             chassis = [o for o in objects if o.name in cfg["empty_chassis_classes"]]
             containers = [o for o in objects if o.name in cfg["container_classes"]]
             self._log_stats(t, containers)
-            spreaders = [o for o in objects if o.name in yt_spreader_names(cfg)]
-            if spreaders:
-                self.spreader_seen = t
             vehicles = [o for o in objects if o.name in cfg["vehicle_classes"]]
-            roi = polygon_contour(roi_poly if roi_poly is not None else []) if cfg["use_roi"] else None
             if roi is not None:
-                roi = roi.tolist()
                 heads = [o for o in heads if point_in_polygon(roi, *_yt_center(o.box))]
                 chassis = [o for o in chassis if point_in_polygon(roi, *_yt_center(o.box))]
 
@@ -8335,21 +8376,9 @@ class YTDischargeMonitor:
                 self.grid.sure_t = t   # PLC 방식은 잠김 신호로 켜므로 늘 확인됨
             if drop is None and target is None and self.vision is not None and frame_size:
                 # 영상 크레인 상태: 이 카메라는 늘 이 상태로 판정(UNKNOWN이면 구역·헤드압착 없음)
-                # 배에 놓인 컨테이너를 '컨테이너를 든 스프레더'로 잘못 봄(216 12/19 14:19:40, 점수 0.27~0.45): 상자 전체가 ROI 좌우 선 밖(far)이고
-                # 0.9 미만이면 확인 안 된 것. 구역은 그대로 켜고 사람 알람만 확인될 때까지 미룸(늘 거르면 구역이 0.2~0.3초 늦고 진짜 알람도 잃음).
-                # 내려놓은 YT가 그 차선에 아직 있을 때(again)만 아예 안 씀
-                seen, far = spreaders, []
-                if roi is not None:
-                    for o in spreaders:
-                        L, R = yt_roi_sides(roi, (o.box[1] + o.box[3]) / 2)
-                        if o.box[2] < L or o.box[0] > R:
-                            far.append(o)
-                if self.grid is not None:
-                    if any(o not in far or o.name in TOPDOWN_GRAB and o.score >= 0.9 for o in spreaders):
-                        self.grid.sure_t = t
-                    if any(e.get("on") and e.get("again") for e in self.grid.entry.values()):
-                        seen = [o for o in spreaders if o not in far or o.name not in TOPDOWN_GRAB or o.score >= 0.9]
-                drop = self.vision.update(t, seen, containers, heads, frame_size, bases=chassis + containers)
+                if self.grid is not None and spreaders:
+                    self.grid.sure_t = t
+                drop = self.vision.update(t, spreaders, containers, heads, frame_size, bases=chassis + containers)
                 if self.grid is not None:
                     self.grid.update(t, drop, objects, frame_size)   # 켜는 시점(open·hds_open)과 칸 구역
                 self.vision.chain_hit(t, drop)
@@ -8388,7 +8417,11 @@ class YTDischargeMonitor:
                     "over": yt_plc_over(target, unit.chassis_box, unit.axis, frame_size), "size": target["size"],
                     "cps_lane": target["cps_lane"], "trolley_lane": target["trolley_lane"]}
                 unit.spreader_over = unit.proxy = None
-                if unit.from_container:
+                if not roi_active:
+                    # 재진입하면 이전 컨테이너 이탈·헤드압착 시간을 이어 세지 않습니다. YT 정차 상태는 유지합니다.
+                    unit.container = unit.container_seen = unit.evaluation = unit.dev_since = None
+                    unit.drop = unit.drop_since = unit.drop_box = unit.spreader_seen = None
+                elif unit.from_container:
                     # 짐을 집거나 내릴 때 스프레더에 가려도 감시 유지. 다른 물체로는 유지하지 않음(지나가는 차).
                     if unit.armed and any(_yt_point_in_box(_yt_center(sp.box), unit.chassis_box) for sp in spreaders):
                         unit.last_seen = t
@@ -8400,10 +8433,7 @@ class YTDischargeMonitor:
                 elif unit.armed:
                     unit.track_container(containers, spreaders, t, cfg)
                 if unit.armed and unit.plc is None and drop is None and unit.spreader_over is None:
-                    # 영상 방식(PLC·스프레더 방식 없음): 화면에 스프레더가 보일 때만 위험구역을 켭니다(12/09 사용자: 스프레더 없이 서 있는
-                    # YT·컨테이너에도 구역이 생겼음). 검출 깜빡임은 lost_grace_sec까지 이어 봅니다.
-                    unit.spreader_over = (self.spreader_seen is not None
-                                          and t - self.spreader_seen <= cfg["lost_grace_sec"])
+                    unit.spreader_over = present
                     if unit.spreader_over != unit.sp_zone:
                         unit.sp_zone = unit.spreader_over
                         logger.info(f"[YT] {self.name} YT{unit.uid} 위험구역 {'켬(스프레더 보임)' if unit.spreader_over else '끔(스프레더 안 보임)'}")
@@ -8424,12 +8454,12 @@ class YTDischargeMonitor:
                     unit.log_restart(t, cfg, f"{what} {gone:.1f}초 동안 안 보임(기준 {cfg['release_sec']:g}초)")
             self.units = [unit for unit in self.units if unit.kept_until == t or t - unit.last_seen <= cfg["release_sec"]]
             self._log_plc(target)
-            if drop is not None:
+            if drop is not None and roi_active:
                 drop["pass_hit"] = self._pass_chassis(t, heads + chassis, drop, frame_size, containers)
             else:
                 self._pass_chassis(t, heads + chassis, None, frame_size, containers)
             self.snapshot = {"timestamp": t, "units": [unit.view(t, cfg) for unit in self.units], "drop": drop,
-                             "lane_dir": self.lane_dir}
+                             "lane_dir": self.lane_dir, "spreader_roi_active": roi_active}
             if self.grid is not None and drop is not None and frame_size:
                 if drop.get("vision") is None:
                     if self.vision is not None:
@@ -8469,8 +8499,12 @@ class YTDischargeMonitor:
                 self.grid._scale(frame_size)
                 self.snapshot["grid"] = {"lines": self._grid_lines(roi=roi_poly)}
             if self.view_grid is not None and frame_size:
-                self.view_grid._scale(frame_size)
-                self.snapshot["grid_view"] = self._grid_lines(self.view_grid, roi_poly)
+                g = self.view_grid
+                g._scale(frame_size)
+                self.snapshot["grid_view"] = self._grid_lines(g, roi_poly)
+                for u in self.snapshot["units"]:
+                    if roi_active and u["armed"]:
+                        u["hds_band"] = g.hds_band(*g._ground_lane(u["chassis_box"], cells=True))
             return self.snapshot
 
     def _plc_state(self, t, plc, lane):
@@ -8503,16 +8537,16 @@ class YTDischargeMonitor:
         g = g or self.grid
         if g.W is None:
             return []
-        ys = [r * g.rh() for r in range(g.rows)] if any(b["curve"] for b in g.bounds) else [0.0]
-        return [tuple((g.X(i, y), y) for y in ys + [g.H]) for i in range(g.ncols + 1)]
+        ys = g.column_ys()
+        return [tuple((g.X(i, y), y) for y in ys) for i in range(g.ncols + 1)]
 
     def _grid_lines(self, g=None, roi=None):
         """화면에 그릴 격자 선(진한 초록): 열 경계 ncols + 1줄(점선 + 가운데 선, 차선 사이 틈의 가운데 선은 뺌), 행 경계 rows − 1줄.
-        차선 사이 틈을 적은 카메라(gaps, 인천)는 작업 차선 ROI 안쪽만 그림(12/23 사용자: 격자가 크레인 구조물 위까지 나감). 판정과는 무관."""
+        인천 실선 격자는 ROI 안쪽 선만 표시합니다. ROI를 바꿔도 바닥 차선의 위치와 칸 간격은 유지합니다."""
         g = g or self.grid
         if g.W is None:
             return []
-        lines = [part for i, col in enumerate(self._grid_cols(g)) if i % g.split == 0 or i // g.split not in g.gaps
+        lines = [part for i, col in enumerate(self._grid_cols(g)) if i in g.visible_cols
                  for part in zip(col, col[1:])]
         lines += [((g.X(0, r * g.rh()), r * g.rh()), (g.X(g.ncols, r * g.rh()), r * g.rh())) for r in range(1, g.rows)]
         if g.gaps and roi is not None and len(roi) >= 3:
@@ -9071,6 +9105,8 @@ class YTHeadCrushDetector(_YTDetectorBase):
         snapshot = kwargs.get('yt_snapshot') or {}
         hold = float(self.config["deviation_hold_sec"])
         triggered = _yt_reported_events(self, YT_HEAD_CRUSH_EVENT, frame, fid, kwargs)
+        if snapshot.get("spreader_roi_active") is False:
+            return triggered
         drop = snapshot.get("drop")
         vhit = (drop or {}).get("vision_hit")
         if vhit is not None and vhit["sec"] >= drop["hold_sec"]:
@@ -9347,14 +9383,15 @@ class YTZonePersonDetector(_YTDetectorBase):
         return out
 
     def zone_shapes(self, snapshot):
-        """판정·화면에 쓰는 구역 [(YT 상태, 네 점)]: 위험구역은 차선 방향(snapshot lane_dir)으로 기울인 평행사변형
-        (yt_lane_polygon, 방향을 아직 못 잡았으면 직사각형), 운전자 하차 구역은 직사각형입니다."""
+        """판정·화면에 쓰는 구역 [(YT 상태, 다각형)]. 작업·하차는 같은 YT의 작업 차선 폭을 씁니다."""
+        if snapshot.get("spreader_roi_active") is False:
+            return []
         if snapshot.get("grid_zones") is not None:
             return snapshot["grid_zones"]   # 격자 칸 구역(YTGridZones): 켜는 시점·하차·차 진행 차로까지 정해 둠
         zones = self.danger_zones(snapshot)
         lane = snapshot.get("lane_dir")
-        return ([(where, yt_lane_polygon(zone, lane)) for where, zone in zones]
-                + [(where, yt_lane_polygon(zone, None)) for where, zone in self.driver_zones(snapshot, zones)])
+        return ([(where, yt_lane_polygon(zone, lane, where.get("hds_band"))) for where, zone in zones]
+                + [(where, yt_lane_polygon(zone, None, where.get("hds_band"))) for where, zone in self.driver_zones(snapshot, zones)])
 
     def process(self, tracks, track_map, frame, fid, **kwargs):
         snapshot = kwargs.get('yt_snapshot') or {}
@@ -9475,7 +9512,7 @@ def yt_draw_zones(image, snapshot, shapes, scale=(1.0, 1.0), ui=1.0):
     def pt(x, y):
         return int(round(x * sx)), int(round(y * sy))
 
-    for (x1, y1), (x2, y2) in snapshot.get("grid_view") or []:   # 판정에 안 쓰는 격자(vision_map 없음): 선만
+    for (x1, y1), (x2, y2) in snapshot.get("grid_view") or []:   # vision_map이 없는 카메라의 격자선
         cv2.line(image, pt(x1, y1), pt(x2, y2), (40, 140, 20), max(1, int(round(ui))))
     grid = snapshot.get("grid")
     if grid:
