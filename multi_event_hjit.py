@@ -428,12 +428,12 @@ def load_system_config():
             },
             # Backreach와 Apron Backreach는 카메라·이벤트별로 사람과 차량(YT 헤드·샤시 포함)의 쿨다운을 따로 셉니다.
             # 스프레더·컨테이너·탱크는 알람하지 않습니다(BackreachDetector.ALARM_CLASSES).
-            # ON·OFF(BackreachSpreaderGate): 화면의 스프레더로 정합니다: side가 ROI 좌우 범위 안의 스프레더를
-            # spreader_on_sec(초) 넘게 보면 ON, spreader_miss_frames(추론 프레임)보다 오래 못 보면 OFF.
+            # 같은 호기 1번 TOPDOWN의 해치 운반 상태가 2·3번 감시도 켜고 끕니다.
+            # SIDE 스프레더는 1번의 하역 완료 판단만 보조하고, 단독으로 감시를 켜지 않습니다.
             # idle_infer_fps: 감시 OFF인 동안(이벤트를 낼 수 없음) side 추론 횟수(초당, 0 = 줄이지 않음).
             "backreach": {"enabled": True, "cooldown_sec": 600, "api_event_type": 12, "blur_face": True, "blur_plate": True,
-                          "idle_infer_fps": 3.0, "spreader_on_sec": 3.0, "spreader_miss_frames": 3},
-            # 1번 TOPDOWN에서 해치 운반 중 초록 Apron ROI를 감시합니다. 기존 SIDE Backreach와 별도입니다.
+                          "idle_infer_fps": 3.0},
+            # 1번 TOPDOWN에서 해치 운반 중 초록 Apron ROI를 감시합니다. 2·3번 Backreach와 감시 구간을 공유합니다.
             APRON_BACKREACH_EVENT: {"enabled": True, "cooldown_sec": 600, "api_event_type": 12,
                                     "blur_face": True, "blur_plate": True},
             # YT 헤드압착(관제 11)과 양하 중 위험구역 사람 진입(관제 10 QC_APRON_HDS). Backreach와 같은 topdown을 씁니다.
@@ -464,7 +464,7 @@ def load_system_config():
         # 클래스는 이름(대소문자 무관, model_class_names) 또는 번호("7")로 적습니다.
         # - 메인 V2(speeding): 승용차·트럭·야드트럭 0.6, 컨테이너·리치스태커 0.5. plate는 적지 않아 버립니다(번호판은
         #   plate.dxnn). 사람·하반신(6·7번)은 모델에 들어오면 이름을 채우고 여기에 적습니다.
-        # - topdown·side: Backreach의 PERSON 기준은 0.25로 유지하고 YT에만 평택 기준 0.5를 적용합니다.
+        # - TOPDOWN 사람 기본값 0.25, YT 사람 기준 0.5, SIDE 스프레더·사람·YT 헤드·샤시 기본값 0.4.
         # - PPU 출력 모델(얼굴)은 장치가 약 0.25 아래를 먼저 버려서 그보다 낮은 값은 효과가 없습니다.
         # 검출한 뒤의 판정 기준은 이벤트 설정에 따로 있습니다(번호판 인식 plr.det_conf).
         "model_confidences": {
@@ -474,7 +474,7 @@ def load_system_config():
             "PLATE": {"plate": 0.1},
             # 13번이 해치인 모델로 바꿀 때만 여기에 "HATCH" 점수 기준을 추가합니다.
             "TOPDOWN": {name: 0.25 for name in TOPDOWN_CLASS_NAMES if name not in TOPDOWN_NEGATIVE and name != "HATCH"},
-            "SIDE": {name: 0.25 for name in ("spreader", "person", "YT_HEADER", "chassis")},
+            "SIDE": {name: 0.4 for name in ("spreader", "person", "YT_HEADER", "chassis")},
         },
         "model_output_formats": {
             "MAIN_V2": "yolo",
@@ -4615,62 +4615,64 @@ def format_ai_fps_log(cam):
         # topdown 실제 추론 횟수입니다. 감시 대기 중(Backreach는 감시 OFF, YT는 양하 감시 전)에는 덜 돌리므로 따로 적습니다.
         line += f" infer_fps={cam.backreach_infer_fps():.1f}({person_pass_model(cam.events).lower()})"
     if BACKREACH_EVENT in cam.events:
-        # Backreach 감시 ON·OFF(스프레더로 정함)
+        # 1번 TOPDOWN 해치 운반 중에만 감시
         line += f" backreach={'ON' if cam._read_backreach_state()[0] == 1 else 'OFF'}"
     if APRON_BACKREACH_EVENT in cam.handlers:
         line += f" apron_backreach={cam.handlers[APRON_BACKREACH_EVENT].transfer.direction or 'OFF'}"
     return line
 
 
-class BackreachSpreaderGate:
-    """Backreach 감시 ON·OFF(카메라마다).
+class HatchBackreachGate:
+    """한 호기의 1번 TOPDOWN 해치 운반 판정을 2·3번 워커에 전달합니다.
 
-    화면의 스프레더로 정합니다: topdown이 스프레더를
-    spreader_on_sec(3초) 넘게 보면 ON, spreader_miss_frames(3) 추론 프레임보다 오래 못 보면 OFF입니다.
-    그 이하로 끊긴 것은 검출 깜빡임으로 보고 ON 상태와 ON까지의 3초 세기를 이어 갑니다.
-    read_state()는 (1·0, 변경 번호)입니다. 변경 번호는 ON·OFF가 바뀔 때마다 늘어, 추론·블러 중에
-    구간이 바뀐 이벤트를 버리는 데 씁니다."""
+    1번 핸들러가 교체되면 이전 워커의 늦은 결과는 무시합니다. SIDE는 해치 하역 뒤
+    상승 확인에 쓰는 좌표만 줍니다. 카메라 간 잠금은 좌표·상태 복사에만 씁니다.
+    """
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._source = None
+        self._samples = {}
+        self._last_infer = None
+        self._on = False
+        self._generation = 0
 
-    def __init__(self, config, name=""):
-        self.on_sec = float(config.get("spreader_on_sec", 3.0))
-        self.miss_frames = int(config.get("spreader_miss_frames", 3))
-        self.spreader_ids = {TOPDOWN_CLASS_NAMES.index(n) for n in config.get("spreader_classes", ["SPREADER"])
-                             if n in TOPDOWN_CLASS_NAMES}
-        self.name = name
-        self.on = False
-        self.generation = 0
-        self.seen_since = None   # 스프레더가 (끊김 허용 안에서) 계속 보이기 시작한 시각
-        self.missed = 0          # 스프레더를 못 본 연속 추론 프레임 수
+    def bind(self, source):
+        with self._lock:
+            self._source = source
+            self._last_infer = None
+            self._on = False
+            self._samples.clear()
 
-    def update(self, detections, now=None):
-        """새로 추론한 topdown 검출(행: x1, y1, x2, y2, 점수, 클래스)로 상태를 갱신합니다.
-        직전 검출을 다시 쓰는 프레임에는 부르지 않습니다(프레임 = topdown 추론 한 번)."""
-        now = time.monotonic() if now is None else now
-        seen = detections is not None and any(int(d[5]) in self.spreader_ids for d in detections)
-        if seen:
-            self.missed = 0
-            if self.seen_since is None:
-                self.seen_since = now
-            if not self.on and now - self.seen_since >= self.on_sec:
-                self._set(True, f"스프레더 {now - self.seen_since:.1f}초")
-        else:
-            self.missed += 1
-            if self.missed > self.miss_frames:
-                self.seen_since = None
-                if self.on:
-                    self._set(False, f"스프레더 {self.missed}프레임 안 보임")
+    def observe(self, cam_id, at, positions):
+        with self._lock:
+            old = self._samples.get(cam_id)
+            if old is None or at > old[0]:
+                self._samples[cam_id] = (at, positions)
 
-    def _set(self, on, reason):
-        self.on = on
-        self.generation += 1
-        logger.info(f"[BACKREACH] {self.name} {reason} → 감시 {'ON' if on else 'OFF'}")
+    def side_samples(self):
+        with self._lock:
+            return self._samples.copy()
 
-    def read_state(self):
-        return (1 if self.on else 0), self.generation
+    def publish(self, source):
+        with self._lock:
+            if source is not self._source:
+                return
+            if source.on and not self._on:
+                self._generation += 1
+            self._on = source.on
+            self._last_infer = source.last_infer
+
+    def read_state(self, now=None):
+        with self._lock:
+            now = time.monotonic() if now is None else now
+            if (not TOPDOWN_HAS_HATCH or self._last_infer is None
+                    or now - self._last_infer > ApronHatchTransfer.INPUT_TIMEOUT_SEC):
+                self._on = False
+            return int(self._on), self._generation
 
 
 class BackreachDetector(BaseEventDetector):
-    """Backreach 감시. 감시 ON(스프레더, BackreachSpreaderGate)이면 사람·차량·YT(ALARM_CLASSES) 중
+    """Backreach 감시. 감시 ON(1번 해치 운반 중)이면 사람·차량·YT(ALARM_CLASSES) 중
     bbox가 다각형 ROI와 조금이라도 겹치거나 경계에 닿는 객체를 이벤트로 냅니다.
     중심점·하단점 기준이 아니고, 오목한 ROI도 그대로 판정합니다. 빈 ROI에서는 이벤트가 없습니다.
     사람·YT는 side, 차량은 speeding(YT 이벤트를 같이 켠 카메라는 모두 topdown)이고 클래스 번호는 topdown 것으로 맞춰
@@ -4740,6 +4742,7 @@ class ApronHatchTransfer:
     TO_SHIP = "backreach_to_ship"
     SPREADER = TOPDOWN_CLASS_NAMES.index("SPREADER")
     MISS_SEC = 1.0
+    INPUT_TIMEOUT_SEC = 2.0
 
     def __init__(self):
         self.generation = 0
@@ -4857,7 +4860,7 @@ class ApronHatchTransfer:
         if contour is None or tracks is None or not TOPDOWN_HAS_HATCH:
             self.reset()
             return
-        if self.last_infer is not None and now - self.last_infer > 2.0:
+        if self.last_infer is not None and now - self.last_infer > self.INPUT_TIMEOUT_SEC:
             self.reset("TOPDOWN 수신 중단")
         self.last_infer = now
         boxes = {int(t[4]): tuple(t[:4]) for t in tracks if t[6] == TOPDOWN_HATCH_ID
@@ -13728,13 +13731,13 @@ class Camera:
     ALERTED_KEEP_SEC = 600.0
 
     def __init__(self, ip, conf, det_main_v2, det_face, det_plate, cam_id,
-                 det_topdown=None, radar_provider=None, apron_side_samples=None):
+                 det_topdown=None, radar_provider=None, backreach_gate=None):
         self.ip = ip
         self.camera_key = ip
         self.conf = conf
         self.cam_id = cam_id
         self.events = camera_events(cam_id, conf)
-        self.apron_side_samples = apron_side_samples if apron_side_samples is not None else {}
+        self.backreach_gate = backreach_gate if backreach_gate is not None else HatchBackreachGate()
         # 설정 반영(cameras.json 다시 읽기, 헬스체크 ROI)이 처리 중인 프레임과 겹치지 않게 잠급니다.
         self.lock = threading.RLock()
         self.receiver_event_status = dict(conf.get('receiver_event_status') or {})
@@ -13753,8 +13756,8 @@ class Camera:
         self.det_main_v2 = det_main_v2
         self.det_face = det_face
         self.det_plate = det_plate
-        # Backreach 감시 ON·OFF(스프레더, BackreachSpreaderGate). Backreach가 설정된 카메라만 있습니다.
-        self.backreach_gate = None
+        # 감시 OFF 때 캐시한 SIDE 결과로 다음 감시 구간의 경보를 내지 않습니다.
+        self._backreach_at_infer = None
         self._last_backreach_state = None
 
         # 추적기는 이벤트가 아니라 카메라 한 대 × 모델(검출 묶음)마다 하나입니다. 같은 모델을 쓰는 이벤트는 추적기를 같이 써서
@@ -13817,7 +13820,6 @@ class Camera:
 
         self._load_roi_conf(conf)
         self._rebuild_handlers()
-        self._attach_backreach_gate()
 
     def _rebuild_handlers(self):
         self.handlers = {}
@@ -13835,6 +13837,10 @@ class Camera:
         yt_handlers = [self.handlers[name] for name in YT_EVENTS if name in self.handlers]
         self.yt_monitor = YTDischargeMonitor(yt_handlers[0].config, f"CAM:{self.cam_id}({self.ip})") \
             if yt_handlers else None
+        if self.cam_id == 1:
+            apron = self.handlers.get(APRON_BACKREACH_EVENT)
+            self.backreach_gate.bind(apron.transfer if apron is not None else None)
+        self._backreach_at_infer = None
 
     def update_config(self, new_conf):
         with self.lock:
@@ -13878,7 +13884,6 @@ class Camera:
                 self.radar_provider = None
             self._load_roi_conf(new_conf)
             self._rebuild_handlers()
-            self._attach_backreach_gate()
 
             logger.info(
                 f" [CAM:{self.ip}] 무중단 설정 리로드 완료: "
@@ -13912,30 +13917,13 @@ class Camera:
             handler.roi_lines = roi_lines or []
 
     # ------------------------------------------------------------------
-    # Backreach 감시 ON·OFF(스프레더)
+    # 1번 TOPDOWN의 해치 운반 상태 공유
     # ------------------------------------------------------------------
-    def _attach_backreach_gate(self):
-        handler = self.handlers.get(BACKREACH_EVENT)
-        self.backreach_gate = BackreachSpreaderGate(handler.config, f"CAM:{self.cam_id}({self.ip})") \
-            if handler is not None else None
-
-    def update_backreach_gate(self, d_topdown, now=None):
-        """topdown·side를 새로 추론한 프레임마다 부릅니다(run_camera_inference). 스프레더로 감시 ON·OFF를 정합니다.
-        side 카메라는 가운데가 ROI 좌우 범위 안인 스프레더만 셉니다: 1호기 2번 카메라에서 side가 화면 왼쪽 위 크레인 고정
-        구조물을 늘 스프레더(0.57~0.85)로 봐 감시가 계속 켜졌습니다(12/16)."""
-        if self.backreach_gate is None:
-            return
-        if d_topdown is not None and len(d_topdown) and self.roi_poly and person_pass_model(self.events) == SIDE_MODEL:
-            xs = [p[0] for p in self.roi_poly]
-            center = (d_topdown[:, 0] + d_topdown[:, 2]) / 2
-            d_topdown = d_topdown[(center >= min(xs)) & (center <= max(xs))]
-        self.backreach_gate.update(d_topdown, now)
-
-    def _read_backreach_state(self):
-        """(감시 ON 1·OFF 0, 변경번호). Backreach가 없는 카메라는 (None, None)입니다."""
+    def _read_backreach_state(self, now=None):
+        """(감시 ON 1·OFF 0, 운반 구간 번호). Backreach가 없는 카메라는 (None, None)입니다."""
         if BACKREACH_EVENT not in self.handlers:
             return None, None
-        return self.backreach_gate.read_state() if self.backreach_gate is not None else (0, 0)
+        return self.backreach_gate.read_state(now)
 
     def _clear_backreach_alarms(self):
         self.visual_alarms = {tid: info for tid, info in self.visual_alarms.items() if info['evt'] != BACKREACH_EVENT}
@@ -13951,7 +13939,7 @@ class Camera:
         positions = tuple(((d[0] + d[2]) / (2 * frame_width), d[3] / frame_height)
                           for d in self.last_topdown_res if d[5] == ApronHatchTransfer.SPREADER
                           and min(xs) <= (d[0] + d[2]) / 2 <= max(xs))
-        self.apron_side_samples[self.cam_id] = (self._last_backreach_infer, positions)
+        self.backreach_gate.observe(self.cam_id, self._last_backreach_infer, positions)
 
     def _sync_backreach_state(self):
         state = self._read_backreach_state()
@@ -13990,9 +13978,11 @@ class Camera:
         idle_fps = float((handler.config if handler is not None else {}).get("idle_infer_fps", 3.0) or 0.0)
         yt_armed = self.yt_monitor is not None and self.yt_monitor.armed()
         apron = self.handlers.get(APRON_BACKREACH_EVENT)
-        due = (self._read_backreach_state()[0] == 1 or (apron is not None and apron.transfer.on) or yt_armed or idle_fps <= 0
+        state = self._read_backreach_state(now)
+        due = (state[0] == 1 or (apron is not None and apron.transfer.on) or yt_armed or idle_fps <= 0
                or self._last_backreach_infer is None or now - self._last_backreach_infer >= 1.0 / idle_fps)
         if due:
+            self._backreach_at_infer = state
             self._last_backreach_infer = now
             self._backreach_infer_times.append(now)
         return due
@@ -14193,7 +14183,7 @@ class Camera:
             "events": list(self.events),
             "roi_poly": [[int(p[0]), int(p[1])] for p in (self.roi_poly or [])],
             "roi_lines": [[int(p[0]), int(p[1])] for p in (self.roi_lines or [])],
-            # Backreach 카메라의 감시 ON(1)·OFF(0, 스프레더로 정함)와 구간 변경 번호입니다. 그 외 카메라는 null입니다.
+            # Backreach 카메라의 감시 ON(1)·OFF(0, 1번 해치 운반으로 정함)와 운반 구간 번호입니다. 그 외 카메라는 null입니다.
             "backreach_on": backreach_on,
             "signal_generation": signal_generation,
             **({"apron_backreach": self.handlers[APRON_BACKREACH_EVENT].transfer.direction or "OFF"}
@@ -14554,7 +14544,9 @@ class Camera:
                 kwargs.update(self._radar_judge_kwargs(fr, t_speed, track_map_speed))
                 handler_tracks, handler_track_map = t_speed, track_map_speed
             elif ename == BACKREACH_EVENT:
-                # topdown의 모든 클래스를 감시 ON·OFF와 함께 넘깁니다. 블러는 topdown 트랙을 메인 모델 번호로 바꿔 씁니다.
+                # 추론 전후에 1번이 새 감시 구간을 시작했다면 다음 SIDE 추론부터 사용합니다.
+                if self._backreach_at_infer != br_state:
+                    continue
                 kwargs = {
                     'privacy_tracks': topdown_privacy_tracks(t_topdown),
                     'topdown_tracks': t_topdown,
@@ -14569,7 +14561,7 @@ class Camera:
                     'privacy_tracks': topdown_privacy_tracks(t_topdown),
                     'topdown_tracks': t_topdown,
                     'infer_time': self._last_backreach_infer,
-                    'side_samples': self.apron_side_samples.copy(),
+                    'side_samples': self.backreach_gate.side_samples(),
                 }
             elif ename in YT_EVENTS:
                 kwargs = handler.frame_inputs(self, yt_ctx)
@@ -14577,9 +14569,15 @@ class Camera:
             try:
                 # 핸들러 실행 (내부에서 과거 시점의 privacy_tracks를 저장하고 ev에 담아 반환해야 함)
                 triggered = handler.process(handler_tracks, handler_track_map, fr, fid, **kwargs)
-                if ename == APRON_BACKREACH_EVENT and not handler.transfer.on:
-                    self._clear_apron_alarms()
+                if ename == APRON_BACKREACH_EVENT:
+                    self.backreach_gate.publish(handler.transfer)
+                    if not handler.transfer.on:
+                        self._clear_apron_alarms()
             except Exception as e:
+                if ename == APRON_BACKREACH_EVENT:
+                    handler.transfer.reset("TOPDOWN 판정 실패")
+                    self.backreach_gate.publish(handler.transfer)
+                    self._clear_apron_alarms()
                 logger.error(f"🚨 [CAM:{self.ip}] {ename} 핸들러 처리 중 예외 발생: {e}\n{traceback.format_exc()}")
                 continue
 
@@ -14977,7 +14975,7 @@ class Camera:
         if BACKREACH_EVENT in self.handlers:
             backreach_on = (self._last_backreach_state or (None, None))[0]
             monitoring = backreach_on == 1 and self.receiver_event_status.get(BACKREACH_EVENT, True) is not False
-            # Backreach 감시 ON·OFF(ON = 스프레더로 감시 ON이고 관제 전송 켜짐)
+            # Backreach 감시 ON·OFF(ON = 1번 해치 운반 중이고 관제 전송 켜짐)
             hud_text(f"BACKREACH {'ON' if monitoring else 'OFF'}", (px(10), hud_y),
                      (0, 255, 0) if monitoring else (0, 200, 255), 0.5)
             hud_y += px(24)
@@ -15045,7 +15043,7 @@ class Camera:
             color = (0, 0, 255) if evt in active_alarms else (0, 255, 0)
             prefix = "[!] " if evt in active_alarms else " -  "
             api_type = receiver_event_type(evt, ((self.conf.get("event_config") or {}).get(evt) or {}).get("api_event_type"))
-            if evt == APRON_BACKREACH_EVENT and not TOPDOWN_HAS_HATCH:
+            if evt in (BACKREACH_EVENT, APRON_BACKREACH_EVENT) and not TOPDOWN_HAS_HATCH:
                 color, prefix = (160, 160, 160), "[NO HATCH] "
             elif (self.receiver_event_status.get(evt, True) is False or not receiver_send_enabled(self.cam_id)
                     or receiver_event_off_hours(self.cam_id, evt, datetime.datetime.now(pytz.timezone("Asia/Seoul")))):
@@ -15386,9 +15384,9 @@ class HealthCheckDaemon:
                         continue
                     remote_name = RECEIVER_EVENT_NAMES.get(event_type)
                     if remote_name:
-                        # 이벤트 설정 상태입니다. Backreach 감시 ON·OFF(스프레더)나 현재 검출 유무와는 별개입니다.
+                        # 이벤트 설정 상태입니다. 해치 운반 감시 ON·OFF나 현재 검출 유무와는 별개입니다.
                         enabled = name in cam.handlers and cam.receiver_event_status.get(name, True) is not False
-                        if name == APRON_BACKREACH_EVENT and not TOPDOWN_HAS_HATCH:
+                        if name in (BACKREACH_EVENT, APRON_BACKREACH_EVENT) and not TOPDOWN_HAS_HATCH:
                             enabled = False
                         statuses[remote_name] = statuses.get(remote_name, False) or enabled
         return [{"event_type": name, "event_status": enabled} for name, enabled in sorted(statuses.items())]
@@ -15644,7 +15642,7 @@ def main():
         logger.error(f"모델 로드 실패. 경로를 확인하십시오: {e}")
         return
 
-    apron_side_samples = {}
+    backreach_gate = HatchBackreachGate()
 
     def make_camera(ip, conf, cam_id):
         events = camera_events(cam_id, conf)
@@ -15653,7 +15651,7 @@ def main():
             event_models.get("MAIN_V2") if "MAIN_V2" in event_model_keys(events) else None,
             d_face, d_plate, cam_id=cam_id,
             det_topdown=event_models.get(person_pass_model(events)) if person_pass_model(events) else None,
-            apron_side_samples=apron_side_samples,
+            backreach_gate=backreach_gate,
         )
 
     cams = []
@@ -15746,8 +15744,6 @@ def main():
                     if key == SIDE_MODEL:
                         cam.last_topdown_res = backreach_side_rows(cam.last_topdown_res, event_models["MAIN_V2"].infer(fr))
                         cam.observe_side_spreaders(w, h)
-                # 새로 추론한 검출의 스프레더로 Backreach 감시 ON·OFF를 정합니다(다시 쓰는 검출은 세지 않음).
-                cam.update_backreach_gate(cam.last_topdown_res)
             d_topdown = cam.last_topdown_res
         return d_main_res, d_topdown
 
