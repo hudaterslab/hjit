@@ -198,18 +198,18 @@ TOPDOWN_MODEL = "TOPDOWN"
 # side에는 차량 클래스가 없어 승용차·트럭·리치스태커는 speeding(MAIN_V2)에서 가져와 합칩니다(12/16 사용자, backreach_side_rows).
 # YT 이벤트를 같이 켠 카메라는 위에서 보는 화면이라 Backreach도 topdown을 씁니다(person_pass_model).
 SIDE_MODEL = "SIDE"
-SIDE_CLASS_NAMES = ("container", "tank", "spreader", "person", "YT_HEADER", "shelter", "chassis")
+# SIDE 모델의 원래 인덱스(3·4·6)를 유지합니다. 다른 출력은 기존 설정에 남아 있어도 받지 않습니다.
+SIDE_CLASS_NAMES = ("", "", "", "person", "YT_HEADER", "", "chassis")
 # topdown.dxnn 클래스(1280x736). 0~8은 9클래스 모델과 같고, 13클래스 모델(12/10 train_v1)은 9~12를 더 냅니다.
-# 13번은 새 모델의 HATCH. 예전 14클래스 모델의 EXTRA와 구별하려고 이름으로 점수 기준을 지정할 때만 씁니다.
+# 13번 EXTRA는 사용하지 않습니다. 해치 감시는 15클래스 모델의 14번 HATCH만 사용합니다.
 TOPDOWN_CLASS_NAMES = ("YT_HEADER", "CONTAINER_40FT", "CONTAINER_20FT", "YT_CHASSIS_EMPTY", "YT_CHASSIS_HALF",
                        "TANK_20FT", "SPREADER", "PERSON", "VEHICLE",
-                       "GRAB_SPREADER_20FT", "GRAB_SPREADER_40FT", "FLOOR_CONE_GROUP", "GRAB_SPREADER_TWIN", "HATCH")
+                       "GRAB_SPREADER_20FT", "GRAB_SPREADER_40FT", "FLOOR_CONE_GROUP", "GRAB_SPREADER_TWIN", "EXTRA", "HATCH")
 TOPDOWN_HATCH_ID = TOPDOWN_CLASS_NAMES.index("HATCH")
 
-# side·speeding 클래스 번호 → topdown 클래스 번호. 추론 직후 바꿔, 뒤의 감시 ON·OFF·추적·판정·블러·화면은 topdown과 같은 번호로 돕니다.
-# 여기 없는 클래스(side 컨테이너·탱크·대피소, speeding 컨테이너·야드트럭)는 버립니다(YT는 side의 헤드·샤시로 봄).
+# side·speeding 클래스 번호 → topdown 클래스 번호. 감시 대상만 추적·판정·블러·화면에 전달합니다.
 SIDE_TO_TOPDOWN = {SIDE_CLASS_NAMES.index(side): TOPDOWN_CLASS_NAMES.index(top) for side, top in (
-    ("spreader", "SPREADER"), ("person", "PERSON"), ("YT_HEADER", "YT_HEADER"), ("chassis", "YT_CHASSIS_EMPTY"))}
+    ("person", "PERSON"), ("YT_HEADER", "YT_HEADER"), ("chassis", "YT_CHASSIS_EMPTY"))}
 SPEEDING_TO_TOPDOWN = {SPEEDING_CLASS_NAMES.index(name): TOPDOWN_CLASS_NAMES.index("VEHICLE")
                        for name in ("normalvehicle", "trunklinetruck", "reachstacker")}
 
@@ -232,9 +232,9 @@ def topdown_label(class_id, model=TOPDOWN_MODEL):
 TOPDOWN_GRAB = {"GRAB_SPREADER_20FT": "20", "GRAB_SPREADER_40FT": "40", "GRAB_SPREADER_TWIN": "40"}
 
 # 바닥 콘 무더기는 사람 오검출을 막는 네거티브 클래스(12/10 사용자): 점수 기준에 안 넣어 추론에서 버립니다.
-TOPDOWN_NEGATIVE = ("FLOOR_CONE_GROUP",)
+TOPDOWN_NEGATIVE = ("FLOOR_CONE_GROUP", "EXTRA")
 
-# 올린 topdown이 13·14클래스이고 짐 집은 스프레더 점수 기준이 있으면 True(check_topdown_class_count가 정함): 영상 크레인 상태가
+# 올린 topdown이 13·14·15클래스이고 짐 집은 스프레더 점수 기준이 있으면 True(check_topdown_class_count가 정함): 영상 크레인 상태가
 # 첫 사이클부터 빈 SPREADER를 빈 스프레더로 봅니다. 9클래스면 False(짐 집은 스프레더를 한 번 보기 전까지 짐 상태 모름).
 TOPDOWN_HAS_GRAB = False
 TOPDOWN_HAS_HATCH = False
@@ -248,22 +248,20 @@ TOPDOWN_PRIVACY_CLASS = {TOPDOWN_CLASS_NAMES.index(name): main_id for name, main
 
 
 def check_topdown_class_count(count, class_conf):
-    """실제 출력과 점수 설정을 함께 확인합니다. 14클래스 출력만으로는 13번이 EXTRA인지 HATCH인지 알 수 없습니다."""
+    """해치 감시에는 15클래스 출력과 HATCH 점수 설정이 모두 필요합니다."""
     global TOPDOWN_HAS_GRAB, TOPDOWN_HAS_HATCH
     TOPDOWN_HAS_GRAB = False
-    if count != 14:
+    class_conf.pop(TOPDOWN_CLASS_NAMES.index("EXTRA"), None)
+    if count != 15:
         class_conf.pop(TOPDOWN_HATCH_ID, None)
     TOPDOWN_HAS_HATCH = TOPDOWN_HATCH_ID in class_conf
     if not TOPDOWN_HAS_HATCH:
-        logger.info(f"[APRON_BACKREACH] 감시 OFF (TOPDOWN {count}클래스, 새 14클래스 모델과 model_confidences.TOPDOWN.HATCH 필요)")
-    if count not in (9, 13, 14):
-        logger.warning(f"[MODEL] topdown.dxnn 클래스 수({count})를 확인하세요. 9·13·14클래스 topdown을 지원합니다.")
+        logger.info(f"[APRON_BACKREACH] 감시 OFF (TOPDOWN {count}클래스, 15클래스 모델과 model_confidences.TOPDOWN.HATCH 필요)")
+    if count not in (9, 13, 14, 15):
+        logger.warning(f"[MODEL] topdown.dxnn 클래스 수({count})를 확인하세요. 9·13·14·15클래스 topdown을 지원합니다.")
         return
-    names = TOPDOWN_CLASS_NAMES[:count]
-    if count == 14 and not TOPDOWN_HAS_HATCH:
-        names = names[:-1] + ("13번 미사용",)
-    logger.info(f"[MODEL] topdown 클래스 {count}개: {', '.join(names)}")
-    if count >= 13:   # 14클래스도 컨테이너를 든 스프레더(9·10·12)는 13클래스와 같음
+    logger.info(f"[MODEL] topdown 클래스 {count}개: {', '.join(TOPDOWN_CLASS_NAMES[:count])}")
+    if count >= 13:   # 컨테이너를 든 스프레더(9·10·12)는 동일
         table = {str(k).lower() for k in (SYS_CFG["model_confidences"].get(TOPDOWN_MODEL) or {})}
         miss = [n for n in TOPDOWN_GRAB if n.lower() not in table]
         if miss:
@@ -301,8 +299,10 @@ def class_confidences(model_key):
         name = str(key).strip()
         if name.isdigit():
             class_id = int(name)
+            if model_key == SIDE_MODEL and class_id not in SIDE_TO_TOPDOWN:
+                continue
             if model_key == TOPDOWN_MODEL and class_id == TOPDOWN_HATCH_ID:
-                logger.warning("[MODEL] TOPDOWN 13번은 구형 EXTRA와 겹쳐 숫자 설정을 무시합니다. 해치 모델은 HATCH로 지정하세요.")
+                logger.warning("[MODEL] TOPDOWN 14번은 숫자 설정을 무시합니다. 해치 모델은 HATCH로 지정하세요.")
                 continue
         elif name.lower() in ids:
             class_id = ids[name.lower()]
@@ -429,7 +429,6 @@ def load_system_config():
             # Backreach와 Apron Backreach는 카메라·이벤트별로 사람과 차량(YT 헤드·샤시 포함)의 쿨다운을 따로 셉니다.
             # 스프레더·컨테이너·탱크는 알람하지 않습니다(BackreachDetector.ALARM_CLASSES).
             # 같은 호기 1번 TOPDOWN의 해치 운반 상태가 2·3번 감시도 켜고 끕니다.
-            # SIDE 스프레더는 1번의 하역 완료 판단만 보조하고, 단독으로 감시를 켜지 않습니다.
             # idle_infer_fps: 감시 OFF인 동안(이벤트를 낼 수 없음) side 추론 횟수(초당, 0 = 줄이지 않음).
             "backreach": {"enabled": True, "cooldown_sec": 600, "api_event_type": 12, "blur_face": True, "blur_plate": True,
                           "idle_infer_fps": 3.0},
@@ -451,8 +450,8 @@ def load_system_config():
         # NPU 모델. 키는 model_confidences·model_output_formats·model_engine_pool_sizes와 같습니다.
         # - MAIN_V2(speeding 640x384, SPEEDING_CLASS_NAMES): 과속 카메라의 차량·컨테이너·리치스태커·야드트럭.
         #   FACE(face): 사진 얼굴 가리기. PLATE(plate): 사진 번호판 가리기·과속 번호판 인식
-        # - TOPDOWN(topdown 1280x736, 9·13·14클래스): YT 헤드압착·사람 진입, 1번 HATCH로 Apron Backreach 감시
-        # - SIDE(side 640x384, 7클래스): Backreach의 스프레더·사람·YT. 차량은 MAIN_V2(YT 이벤트를 같이 켠 카메라는 topdown 하나)
+        # - TOPDOWN(topdown 1280x736, 9·13·14·15클래스): YT 헤드압착·사람 진입, 1번 HATCH로 Backreach 공통 감시
+        # - SIDE(side 640x384, 7클래스): Backreach의 사람·YT 헤드·샤시. 차량은 MAIN_V2
         "models": {
             "MAIN_V2": "speeding.dxnn",
             "FACE": "face.dxnn",
@@ -464,7 +463,7 @@ def load_system_config():
         # 클래스는 이름(대소문자 무관, model_class_names) 또는 번호("7")로 적습니다.
         # - 메인 V2(speeding): 승용차·트럭·야드트럭 0.6, 컨테이너·리치스태커 0.5. plate는 적지 않아 버립니다(번호판은
         #   plate.dxnn). 사람·하반신(6·7번)은 모델에 들어오면 이름을 채우고 여기에 적습니다.
-        # - TOPDOWN 사람 기본값 0.25, YT 사람 기준 0.5, SIDE 스프레더·사람·YT 헤드·샤시 기본값 0.4.
+        # - TOPDOWN 사람 기본값 0.25, YT 사람 기준 0.5, SIDE 사람·YT 헤드·샤시 기본값 0.4.
         # - PPU 출력 모델(얼굴)은 장치가 약 0.25 아래를 먼저 버려서 그보다 낮은 값은 효과가 없습니다.
         # 검출한 뒤의 판정 기준은 이벤트 설정에 따로 있습니다(번호판 인식 plr.det_conf).
         "model_confidences": {
@@ -472,9 +471,9 @@ def load_system_config():
                         "yardtruck": 0.6},
             "FACE": {"face": 0.35},
             "PLATE": {"plate": 0.1},
-            # 13번이 해치인 모델로 바꿀 때만 여기에 "HATCH" 점수 기준을 추가합니다.
+            # 15클래스(14번 HATCH) 모델로 바꿀 때만 여기에 "HATCH" 점수 기준을 추가합니다.
             "TOPDOWN": {name: 0.25 for name in TOPDOWN_CLASS_NAMES if name not in TOPDOWN_NEGATIVE and name != "HATCH"},
-            "SIDE": {name: 0.4 for name in ("spreader", "person", "YT_HEADER", "chassis")},
+            "SIDE": {name: 0.4 for name in SIDE_CLASS_NAMES if name},
         },
         "model_output_formats": {
             "MAIN_V2": "yolo",
@@ -4623,51 +4622,48 @@ def format_ai_fps_log(cam):
 
 
 class HatchBackreachGate:
-    """한 호기의 1번 TOPDOWN 해치 운반 판정을 2·3번 워커에 전달합니다.
-
-    1번 핸들러가 교체되면 이전 워커의 늦은 결과는 무시합니다. SIDE는 해치 하역 뒤
-    상승 확인에 쓰는 좌표만 줍니다. 카메라 간 잠금은 좌표·상태 복사에만 씁니다.
-    """
+    """1번 TOPDOWN 한 곳에서 결정한 감시 구간을 같은 호기 2·3번 워커와 공유합니다."""
     def __init__(self):
         self._lock = threading.Lock()
         self._source = None
-        self._samples = {}
         self._last_infer = None
         self._on = False
         self._generation = 0
+        self._measure = ""
+
+    def _set(self, on, state, reason):
+        # 해제와 로그를 같은 잠금 안에서 한 번만 처리합니다. 1번 수신이 멎으면 2·3번이 먼저 해제할 수 있습니다.
+        if self._on == on:
+            return
+        self._on = on
+        if on:
+            self._generation += 1
+        logger.info(f"[APRON_BACKREACH] CAM:1 {'ON' if on else 'OFF'} state={state} "
+                    f"reason={reason} {self._measure} generation={self._generation}")
 
     def bind(self, source):
         with self._lock:
+            self._set(False, ApronHatchTransfer.IDLE, "1번 감시 설정 변경")
             self._source = source
             self._last_infer = None
-            self._on = False
-            self._samples.clear()
-
-    def observe(self, cam_id, at, positions):
-        with self._lock:
-            old = self._samples.get(cam_id)
-            if old is None or at > old[0]:
-                self._samples[cam_id] = (at, positions)
-
-    def side_samples(self):
-        with self._lock:
-            return self._samples.copy()
 
     def publish(self, source):
         with self._lock:
             if source is not self._source:
                 return
-            if source.on and not self._on:
-                self._generation += 1
-            self._on = source.on
+            if source.on and self._last_infer == source.last_infer:
+                return  # 타임아웃 뒤 캐시로 다시 켜지지 않음
             self._last_infer = source.last_infer
+            self._measure = source.measurement()
+            self._set(source.on, source.state, source.reason)
 
     def read_state(self, now=None):
         with self._lock:
             now = time.monotonic() if now is None else now
-            if (not TOPDOWN_HAS_HATCH or self._last_infer is None
-                    or now - self._last_infer > ApronHatchTransfer.INPUT_TIMEOUT_SEC):
-                self._on = False
+            if not TOPDOWN_HAS_HATCH:
+                self._set(False, ApronHatchTransfer.IDLE, "HATCH 모델 없음")
+            elif self._last_infer is None or now - self._last_infer > ApronHatchTransfer.INPUT_TIMEOUT_SEC:
+                self._set(False, ApronHatchTransfer.IDLE, "TOPDOWN 수신 중단")
             return int(self._on), self._generation
 
 
@@ -4684,7 +4680,7 @@ class BackreachDetector(BaseEventDetector):
     # 가로 1280으로 받습니다(GPU가 1920 → 1280으로 바로 줄이고, CPU는 위아래 빈칸만 채움).
     stream_max_width = 1280
     # 크레인이 옮기는 스프레더·컨테이너·탱크는 빼고, 구역에 들어온 사람·차량·YT만 알람합니다(2026-11-24 결정).
-    # 감시가 켜질 때(스프레더가 보임)는 크레인 자신의 스프레더·매단 컨테이너가 백리치에 닿아 사람 없이도 알람이 났습니다.
+    # 스프레더·매단 컨테이너가 백리치에 닿아도 그 자체로는 알람하지 않습니다.
     ALARM_CLASSES = frozenset(TOPDOWN_CLASS_NAMES.index(n) for n in
                               ("PERSON", "VEHICLE", "YT_HEADER", "YT_CHASSIS_EMPTY", "YT_CHASSIS_HALF"))
 
@@ -4721,7 +4717,7 @@ class BackreachDetector(BaseEventDetector):
                              'class_id': class_id, 'raw_tid': raw_tid}],
                 'decision_trace': {
                     'detector': 'BackreachDetector',
-                    'reason': 'spreader_on_and_bbox_overlaps_roi',
+                    'reason': 'hatch_transfer_and_bbox_overlaps_roi',
                     'backreach_on': 1,
                     'signal_generation': kwargs.get('signal_generation'),
                     'model': model,
@@ -4735,81 +4731,160 @@ class BackreachDetector(BaseEventDetector):
 
 
 class ApronHatchTransfer:
-    """인천 1번 TOPDOWN. 왼쪽은 Backreach, 오른쪽은 배, 중간은 작업자가 그린 Apron ROI입니다.
-    운반 중에는 정지해도 감시합니다. SIDE는 하역 뒤 스프레더가 올라가는지 확인할 때만 참고합니다.
-    """
+    """1번 TOPDOWN 전용. 화면 왼쪽은 Backreach, 가운데는 Apron, 오른쪽은 배입니다."""
+    IDLE = "idle"
     TO_LAND = "ship_to_backreach"
+    PLACED = "placed"
     TO_SHIP = "backreach_to_ship"
     SPREADER = TOPDOWN_CLASS_NAMES.index("SPREADER")
     MISS_SEC = 1.0
     INPUT_TIMEOUT_SEC = 2.0
+    EMPTY_SEC = 1.0
+    RISE_SEC = 0.5
+    RISE_RATIO = 1.15
+    HATCH_TOL = 0.03
+    MIN_WIDTH_1280 = 30
+    # 높은 스프레더가 바닥 차선보다 왼쪽으로 밀리는 화각 보정. 빈손으로 새로 켤 때만 사용합니다.
+    LOW_HEIGHT_1280 = 160
+    LEFT_SHIFT_PER_PX = 3.0
+    MAX_LEFT_FRACTION = 0.90
 
     def __init__(self):
+        self.state = self.IDLE
         self.generation = 0
-        self.direction = None
+        self.last_infer = None
+        self.lengths = (None, None, None, None)
         self.reset()
 
     @property
     def on(self):
-        return self.direction is not None
+        return self.state in (self.TO_LAND, self.TO_SHIP)
 
-    def reset(self, reason="입력 초기화"):
-        if self.on:
-            logger.info(f"[APRON_BACKREACH] CAM:1 {self.direction} OFF ({reason})")
-        self.direction = self.tid = self.last_box = self.last_seen = self.last_infer = None
-        self.crossed = False
-        self.land_at = None
-        self.returned_to_ship = False
+    @property
+    def direction(self):
+        return self.state if self.on else None
+
+    @property
+    def needs_inference(self):
+        # 3fps 대기 중에도 해치나 왼쪽 스프레더가 보이면 1초·2초 판정에 새 프레임을 씁니다.
+        return self.on or self.check_left or bool(self.hold or self.history)
+
+    def measurement(self):
+        sp, lid, rs, rh = self.lengths
+        def fmt(v):
+            return "-" if v is None else f"{v:.3f}"
+        return f"sp_h={fmt(sp)} hatch_h={fmt(lid)} sp_ratio={fmt(rs)} hatch_ratio={fmt(rh)}"
+
+    def _set(self, state, reason):
+        if not self.on and state in (self.TO_LAND, self.TO_SHIP):
+            self.generation += 1
+        self.state, self.reason = state, reason
+        self.tid = self.last_box = self.last_seen = None
+        self.crossed = self.landed_side = self.saw_backreach = False
+        self.check_left = False
         self.history = {}
         self.other_tids = set()
-        self.side_low = {}
-        self.empty_x = None
+        self.base = self.hold = None
+        self.start_heights = (None, None)
+        self.returned_to_ship = False
+
+    def reset(self, reason="입력 초기화"):
+        self.last_infer = None
+        self._set(self.IDLE, reason)
 
     @staticmethod
     def _cx(box):
         return (box[0] + box[2]) / 2
 
-    def _start(self, now, boxes, spreaders, contour, width):
-        """같은 해치의 이동·크기 변화를 확인합니다. 배 위와 바닥에 놓인 해치가 같이 보여도 따로 셉니다."""
+    @staticmethod
+    def _height(box):
+        return float(box[3] - box[1]) if box is not None else None
+
+    @classmethod
+    def _location(cls, sp, contour, width):
+        """중심과 같은 y의 ROI 왼쪽 여부, 내부 여부, 원근 보정 후 빈손 시작 가능 여부."""
+        if sp is None:
+            return False, False, False
+        x, y = map(float, _yt_center(sp))
+        if cv2.pointPolygonTest(contour, (x, y), False) >= 0:
+            return False, True, False
+        left = None
+        for i, (x2, y2) in enumerate(contour):
+            x1, y1 = contour[i - 1]
+            if min(y1, y2) <= y <= max(y1, y2):
+                edge = min(x1, x2) if y1 == y2 else x1 + (x2 - x1) * (y - y1) / (y2 - y1)
+                left = edge if left is None else min(left, edge)
+        if left is None or x >= left:
+            return False, False, False
+        # 1280 화면에서 낮은 20ft는 약 140~160px. 높이 들면 커지는 만큼 시작 경계만 왼쪽으로
+        # 옮기되, 화면 왼쪽 끝은 남겨 둡니다. 복귀 확인은 보정하지 않은 실제 ROI 안에서만 합니다.
+        excess = max(0.0, cls._height(sp) - cls.LOW_HEIGHT_1280 * width / 1280)
+        shift = min(cls.MAX_LEFT_FRACTION * left, cls.LEFT_SHIFT_PER_PX * excess)
+        return True, False, x < left - shift
+
+    def _measure(self, sp, box):
+        # 이동 시작 전과 비교합니다. 내려놓음 판정에서는 최저점 기준으로 다시 기록합니다.
+        sh, hh = self._height(sp), self._height(box)
+        s0, h0 = self.start_heights
+        self.lengths = (sh, hh, sh / s0 if sh and s0 else None, hh / h0 if hh and h0 else None)
+
+    def _motion(self, now, boxes, sp, contour, width):
+        """2초 안에 같은 해치가 들리거나 차선 쪽으로 이동하면 운반 방향을 정합니다."""
         middle = (contour[:, 0].min() + contour[:, 0].max()) / 2
         self.history = {tid: h for tid, h in self.history.items() if now - h[-1][0] <= self.MISS_SEC}
         for tid, box in boxes.items():
             recent = self.history.setdefault(tid, deque())
-            recent.append((now, box))
+            recent.append((now, box, self._height(sp)))
             while now - recent[0][0] > 2.0:
                 recent.popleft()
             if len(recent) < 3:
                 continue
-            # 위에서 보면 들어 올릴수록 상자가 커집니다. 스프레더가 가려지면 Apron 방향의 가로 이동으로도 확인합니다.
             base = recent[0][1]
             x0 = self._cx(base)
             dx = self._cx(box) - x0
             from_ship = x0 > middle
             in_lane = box_overlaps_polygon(base, contour)
             moved = abs(dx) >= width * 0.025 and (in_lane or (dx < 0) == from_ship)
-            raised = (box[3] - box[1] >= (base[3] - base[1]) * 1.10
-                      and any(_yt_point_in_box(_yt_center(sp), box) for sp in spreaders))
+            ratio = self._height(box) / self._height(base)
+            raised = ratio >= 1.10 and sp is not None and _yt_point_in_box(_yt_center(sp), box)
             if not (moved or raised):
                 continue
-            # 배 쪽에 막 안착한 뚜껑은 상자가 줄거나 옆 해치와 추적 번호가 바뀔 수 있습니다.
-            # Apron 재진입 전에는 배 위의 좌우 흔들림만으로 다음 양하를 시작하지 않습니다.
             if self.returned_to_ship and from_ship and not raised and not box_overlaps_polygon(box, contour):
                 continue
             to_land = dx < 0 if in_lane and moved else from_ship
-            self.direction = self.TO_LAND if to_land else self.TO_SHIP
+            if to_land and self.state != self.IDLE:
+                continue
+            reason = "해치 들림" if raised else f"해치 이동 dx={dx:.1f}"
+            self._set(self.TO_LAND if to_land else self.TO_SHIP, reason)
+            self.start_heights = (recent[0][2], self._height(base))
             self.tid = tid
-            self.crossed = any(box_overlaps_polygon(b, contour) for _, b in recent)
-            self.generation += 1
-            self.history.clear()
-            logger.info(f"[APRON_BACKREACH] CAM:1 {self.direction} ON (HATCH tid={tid}, 구간 {self.generation})")
-            return
+            self.crossed = any(box_overlaps_polygon(b, contour) for _, b, _ in recent)
+            return box
+        return None
 
-    def _follow(self, now, boxes, contour):
+    def _follow(self, now, boxes, sp, contour):
         """가림 뒤 번호가 바뀌면 같은 해치를 이어 봅니다. 앞서 함께 보이던 다른 해치는 제외합니다."""
+        # 가장자리에서 겹친 바닥 해치에 기존 번호가 남기도 합니다. 진입 전에는 진행 방향으로
+        # 실제 Apron에 들어온 해치가 하나일 때만 그 번호를 이어받습니다.
+        if not self.crossed and boxes:
+            entering = [tid for tid, b in boxes.items() if box_overlaps_polygon(b, contour)
+                        and (self._cx(b) - self._cx(self.last_box)) * (1 if self.state == self.TO_SHIP else -1) > 0]
+            if len(entering) == 1 and (self.tid not in boxes or not box_overlaps_polygon(boxes[self.tid], contour)):
+                self.tid = entering[0]
         if self.tid in boxes:
-            self.other_tids = set(boxes) - {self.tid}
             return boxes[self.tid]
-        if not boxes or now - self.last_seen > self.MISS_SEC:
+        if not boxes:
+            return None
+        # 백리치로 넘어간 해치가 화면 왼쪽에서 잘렸다가 다른 번호로 잡힐 수 있습니다.
+        # 기존에 함께 놓여 있던 해치는 제외하고, 스프레더 바로 아래 한 장만 다시 연결합니다.
+        if self.landed_side and sp is not None:
+            under = [tid for tid, b in boxes.items() if tid not in self.other_tids and
+                     self._cx(b) < contour[:, 0].min() and _yt_point_in_box(_yt_center(sp), b)]
+            if len(under) == 1:
+                self.tid = under[0]
+                self.base = self.hold = None
+                return boxes[self.tid]
+        if now - self.last_seen > self.MISS_SEC:
             return None
         prev = self.last_box
         matches = []
@@ -4824,94 +4899,122 @@ class ApronHatchTransfer:
             gap = max(prev[0], box[0]) - min(prev[2], box[2])
             overlap_y = min(prev[3], box[3]) - max(prev[1], box[1])
             if ((dx < 0) == (self.direction == self.TO_LAND) and gap <= prev[2] - prev[0]
-                    and overlap_y >= 0.5 * (prev[3] - prev[1]) and box_overlaps_polygon(box, contour)):
+                    and overlap_y >= 0.5 * (prev[3] - prev[1])
+                    and (box_overlaps_polygon(box, contour) or
+                         (box_overlaps_polygon(prev, contour) and gap <= 0 and sp is not None
+                          and _yt_point_in_box(_yt_center(sp), box)))):
                 matches.append(tid)
         if len(matches) == 1:
             self.tid = matches[0]
-            self.other_tids = set(boxes) - {self.tid}
             return boxes[self.tid]
         return None
 
-    def _side_rising(self, now, side_samples):
-        """같은 SIDE 카메라에서 내려온 스프레더 하단이 저점보다 화면 높이의 6% 이상 올라가는지 봅니다."""
-        for cam_id, (at, positions) in side_samples.items():
-            if at < self.land_at or not 0 <= now - at <= self.MISS_SEC or not positions:
-                continue
-            prev = self.side_low.get(cam_id)
-            if prev and at <= prev[0]:
-                continue
-            # ROI 좌우 안쪽 스프레더만 입력됩니다. 저점에서 같은 위치의 물체가 위로 빠져야 합니다.
-            x, bottom = max(positions, key=lambda pos: pos[1])
-            if not prev or at - prev[0] > self.MISS_SEC or abs(x - prev[1]) > 0.12:
-                self.side_low[cam_id] = (at, x, bottom, 0)
-                continue
-            low = max(prev[2], bottom)
-            rises = prev[3] + 1 if low >= 0.38 and low - bottom >= 0.06 else 0
-            self.side_low[cam_id] = (at, x, low, rises)
-            if rises >= 2:
-                return True
-        return False
+    def _held(self, now, matches, seconds):
+        """반대 관측은 즉시 취소. 미검출(None)은 0.5초까지만 잇고, 다시 확인된 프레임에서만 전환합니다."""
+        if self.hold and now - self.hold[1] > 0.5:
+            self.hold = None
+        if matches is None:
+            return False
+        if not matches:
+            self.hold = None
+            return False
+        self.hold = (self.hold[0] if self.hold else now, now)
+        return now - self.hold[0] >= seconds
 
-    def update(self, now, tracks, roi, width, side_samples):
-        """새 TOPDOWN 추론만 사용합니다. 캐시를 화면에 다시 그린 횟수는 세지 않습니다."""
-        if now is None or now == self.last_infer:
+    def _rise(self, now, sp, box, width):
+        """해치가 그대로인데 스프레더만 올라온 경우. 폭이 좁게 잘린 상자는 측정에서 뺍니다."""
+        sh, hh = self._height(sp), self._height(box)
+        if self.base and hh is not None and abs(hh / self.base[1] - 1) > self.HATCH_TOL + 1e-9:
+            self.base = self.hold = None
+        if sp is None or box is None or sp[2] - sp[0] < self.MIN_WIDTH_1280 * width / 1280:
+            return self._held(now, None, self.RISE_SEC)
+        if not _yt_point_in_box(_yt_center(sp), box):
+            return self._held(now, False, self.RISE_SEC)
+        if self.base is None or sh < self.base[0]:
+            self.base = (sh, hh)
+        ratio = sh / self.base[0]
+        self.lengths = (sh, hh, ratio, hh / self.base[1])
+        return self._held(now, ratio >= self.RISE_RATIO, self.RISE_SEC)
+
+    def update(self, now, tracks, roi, width):
+        """실제 새로 추론한 1번 프레임만 사용합니다. 미검출과 카메라 수신 중단을 구분합니다."""
+        if not TOPDOWN_HAS_HATCH:
+            self.reset("HATCH 모델 없음")
+            return
+        if now is None or (self.last_infer is not None and now <= self.last_infer):
             return
         contour = polygon_contour(roi)
-        if contour is None or tracks is None or not TOPDOWN_HAS_HATCH:
-            self.reset()
+        if contour is None or tracks is None or width <= 0:
+            self.reset("TOPDOWN 입력 없음")
             return
         if self.last_infer is not None and now - self.last_infer > self.INPUT_TIMEOUT_SEC:
             self.reset("TOPDOWN 수신 중단")
         self.last_infer = now
-        boxes = {int(t[4]): tuple(t[:4]) for t in tracks if t[6] == TOPDOWN_HATCH_ID
-                 and t[2] > t[0] and t[3] > t[1] and np.isfinite(t[:4]).all()}
-        spreaders = [t[:4] for t in tracks if t[6] == self.SPREADER]
-        if not self.on:
-            self._start(now, boxes, spreaders, contour, width)
-            if not self.on:
+        boxes = {}
+        best = None
+        for t in tracks:
+            if t[6] not in (TOPDOWN_HATCH_ID, self.SPREADER):
+                continue
+            if t[2] <= t[0] or t[3] <= t[1] or not np.isfinite(t[:4]).all():
+                continue
+            if t[6] == TOPDOWN_HATCH_ID:
+                boxes[int(t[4])] = tuple(t[:4])
+            elif best is None or t[5] > best[5]:
+                best = t
+        sp = best[:4] if best is not None else None
+        left, inside, can_start = self._location(sp, contour, width)
+        # 보정선 도달 직전부터 매 프레임 확인해야, 1초만 보이고 왼쪽으로 사라지는 접근을 놓치지 않습니다.
+        self.check_left = self.state == self.IDLE and left
+        self._measure(sp, None)
+
+        # 해치가 실제로 움직이면, 빈 스프레더만 먼저 본 구간에서도 그 해치에 연결합니다.
+        if self.tid is None:
+            box = self._motion(now, boxes, sp, contour, width)
+            if box is None:
+                if self.state == self.PLACED:
+                    if inside:
+                        self._set(self.IDLE, "스프레더 Apron 진입")
+                elif self.state == self.IDLE:
+                    if self._held(now, can_start if sp is not None else None, self.EMPTY_SEC):
+                        self._set(self.TO_SHIP, "빈 스프레더 Backreach 1초")
+                        self.start_heights = (self._height(sp), None)
+                else:
+                    empty = inside and not any(_yt_boxes_touch(sp, b) for b in boxes.values())
+                    if self._held(now, empty if sp is not None else None, self.EMPTY_SEC):
+                        self._set(self.IDLE, "빈 스프레더 Apron 복귀 1초")
                 return
-        box = self._follow(now, boxes, contour)
-        left, right = float(contour[:, 0].min()), float(contour[:, 0].max())
-        middle = (left + right) / 2
+        else:
+            box = self._follow(now, boxes, sp, contour)
         if box is not None:
             self.last_box, self.last_seen = box, now
+            self.other_tids = set(boxes) - {self.tid}
+            self._measure(sp, box)
             if box_overlaps_polygon(box, contour):
                 self.crossed = True
-                if self.land_at is not None:
-                    self.land_at = self.empty_x = None
-                    self.side_low.clear()
+                self.landed_side = False
+                self.base = self.hold = None
                 return
-        elif now - self.last_seen <= self.MISS_SEC:
-            return
-
-        # 출발할 때부터 ROI 밖이었던 해치가 진입하기 전에 해제되는 것을 막습니다.
         if not self.crossed:
-            if box is None:
-                self.reset("Apron 진입 전 해치 소실")
             return
-        if self.direction == self.TO_SHIP:
-            if box is None or self._cx(box) > middle:
-                self.reset("배 방향 Apron 이탈")
+        middle = (contour[:, 0].min() + contour[:, 0].max()) / 2
+        if self.state == self.TO_SHIP:
+            # 해치를 한 번이라도 들었으면 미검출만으로 빈손 복귀로 처리하지 않습니다.
+            if box is not None and self._cx(box) > middle:
+                self._set(self.IDLE, "해치 배 방향 Apron 이탈")
                 self.returned_to_ship = True
             return
-        # 하역 중에는 왼쪽으로 빠져도 감시합니다. 바닥에 남은 뚜껑과 별개로 스프레더가 올라가야 끝납니다.
-        if self.land_at is None:
-            if box is not None and self._cx(box) > middle:
-                return
-            self.land_at = now
-        if self._side_rising(now, side_samples):
-            self.reset("Backreach 스프레더 상승")
+        if box is not None and self._cx(box) < middle:
+            self.landed_side = True
+        if not self.landed_side:
             return
-        # SIDE에서 놓친 경우, 빈 스프레더가 해치를 두고 왼쪽에서 Apron으로 돌아오는 것으로 분리를 확인합니다.
-        for sp in spreaders:
-            cx = self._cx(sp)
-            if cx > right or any(_yt_point_in_box(_yt_center(sp), b) for b in boxes.values()):
-                continue
-            if self.empty_x is not None and cx > self.empty_x + 0.03 * width and box_overlaps_polygon(sp, contour):
-                self.reset("빈 스프레더 Apron 복귀")
-                return
-            if cx < middle:
-                self.empty_x = cx if self.empty_x is None else min(cx, self.empty_x)
+        # 운반 중 잠깐 보이지 않는 해치를 바닥의 다른 해치로 바꾸어 잡아도, 아직 차선에 있는
+        # 스프레더를 빈손 복귀로 보지 않습니다. 왼쪽 관측 뒤 실제 ROI 재진입을 확인합니다.
+        if left:
+            self.saw_backreach = True
+        if self._rise(now, sp, box, width):
+            self._set(self.PLACED, "해치 정지·스프레더 단독 상승 0.5초")
+        elif self.saw_backreach and inside and not any(_yt_boxes_touch(sp, b) for b in boxes.values()):
+            self._set(self.IDLE, "해치와 분리된 빈 스프레더 Apron 복귀")
 
 
 class ApronBackreachDetector(BackreachDetector):
@@ -4924,8 +5027,7 @@ class ApronBackreachDetector(BackreachDetector):
 
     def process(self, tracks, track_map, frame, fid, **kwargs):
         transfer = self.transfer
-        transfer.update(kwargs.get("infer_time"), kwargs.get("topdown_tracks"), self.roi_poly,
-                        frame.shape[1], kwargs.get("side_samples", {}))
+        transfer.update(kwargs.get("infer_time"), kwargs.get("topdown_tracks"), self.roi_poly, frame.shape[1])
         if not transfer.on:
             return []
         events = super().process(tracks, track_map, frame, fid, backreach_on=1,
@@ -9654,7 +9756,7 @@ class YTZonePersonDetector(_YTDetectorBase):
         for unit in units:
             if unit["chassis_source"] == "chassis_only":
                 continue   # 헤드를 못 본 YT(헤드 상자 = 샤시 상자)
-            x1, y1, x2, y2 = unit["head_box"]
+            x1, y1, x2, y2 = yt_unit_head(unit)
             grow, grow_len = (x2 - x1) * ratio, (y2 - y1) * float(self.config["driver_zone_len_ratio"])
             out.append((dict(unit, hds_kind="driver"), [x1 - grow, y1 - grow_len, x2 + grow, y2 + grow_len]))
         return out
@@ -13931,16 +14033,6 @@ class Camera:
     def _clear_apron_alarms(self):
         self.visual_alarms = {tid: info for tid, info in self.visual_alarms.items() if info['evt'] != APRON_BACKREACH_EVENT}
 
-    def observe_side_spreaders(self, frame_width, frame_height):
-        """SIDE의 기존 추론에서 위치만 복사합니다. 각 워커가 자기 카메라의 최신 좌표 묶음을 교체합니다."""
-        if not TOPDOWN_HAS_HATCH or self.cam_id not in (2, 3) or not self.roi_poly:
-            return
-        xs = [p[0] for p in self.roi_poly]
-        positions = tuple(((d[0] + d[2]) / (2 * frame_width), d[3] / frame_height)
-                          for d in self.last_topdown_res if d[5] == ApronHatchTransfer.SPREADER
-                          and min(xs) <= (d[0] + d[2]) / 2 <= max(xs))
-        self.backreach_gate.observe(self.cam_id, self._last_backreach_infer, positions)
-
     def _sync_backreach_state(self):
         state = self._read_backreach_state()
         if self._last_backreach_state is not None and state != self._last_backreach_state:
@@ -13968,10 +14060,8 @@ class Camera:
         return reader_cls, max_fps, max(width for _, _, width in specs)
 
     def backreach_inference_due(self, now=None):
-        """topdown(Backreach·YT)을 이번 프레임에 추론할지. Backreach 감시가 ON이거나 YT 양하 감시 중이면
-        매 프레임, 아니면(이벤트를 낼 수 없는 동안) backreach.idle_infer_fps(기본 3, 0 = 줄이지 않음)장만 추론하고
-        그 사이는 직전 검출을 다시 씁니다(화면·추적은 계속). Backreach OFF·YT가 멈춰 5초를 기다리는 동안은 초당 3장으로
-        스프레더·YT를 충분히 찾고, 감시가 시작되면 객체·5초 이탈·사람 진입을 놓치지 않게 매 프레임 추론합니다.
+        """해치 운반 후보를 확인 중인 1번, 감시 ON, YT 양하 감시 중에는 매 프레임 추론합니다.
+        그 외에는 idle_infer_fps(기본 3, 0이면 제한 없음)로 줄입니다. 캐시로 해치 시간을 누적하지 않습니다.
         """
         now = time.monotonic() if now is None else now
         handler = self.handlers.get(BACKREACH_EVENT)
@@ -13979,7 +14069,7 @@ class Camera:
         yt_armed = self.yt_monitor is not None and self.yt_monitor.armed()
         apron = self.handlers.get(APRON_BACKREACH_EVENT)
         state = self._read_backreach_state(now)
-        due = (state[0] == 1 or (apron is not None and apron.transfer.on) or yt_armed or idle_fps <= 0
+        due = (state[0] == 1 or (apron is not None and apron.transfer.needs_inference) or yt_armed or idle_fps <= 0
                or self._last_backreach_infer is None or now - self._last_backreach_infer >= 1.0 / idle_fps)
         if due:
             self._backreach_at_infer = state
@@ -14561,7 +14651,6 @@ class Camera:
                     'privacy_tracks': topdown_privacy_tracks(t_topdown),
                     'topdown_tracks': t_topdown,
                     'infer_time': self._last_backreach_infer,
-                    'side_samples': self.backreach_gate.side_samples(),
                 }
             elif ename in YT_EVENTS:
                 kwargs = handler.frame_inputs(self, yt_ctx)
@@ -15732,7 +15821,7 @@ def main():
                                                       max_area_threshold=(h * w) * SPEEDING_MAX_BOX_AREA_FRAC,
                                                       frame_h=h, frame_w=w)
         if any(name in cam.events for name in PERSON_TOPDOWN_EVENTS):
-            # Backreach 감시 OFF이고 YT 양하 감시 중도 아닌 동안은 초당 idle_infer_fps장만 추론하고,
+            # 해치 운반 후보와 감시 중인 이벤트가 없으면 초당 idle_infer_fps장만 추론하고,
             # 그 사이 프레임은 직전 검출을 다시 씁니다(Camera.backreach_inference_due).
             if cam.backreach_inference_due():
                 key = person_pass_model(cam.events)
@@ -15743,7 +15832,6 @@ def main():
                     cam.last_topdown_res = detection_array(model.infer(fr))
                     if key == SIDE_MODEL:
                         cam.last_topdown_res = backreach_side_rows(cam.last_topdown_res, event_models["MAIN_V2"].infer(fr))
-                        cam.observe_side_spreaders(w, h)
             d_topdown = cam.last_topdown_res
         return d_main_res, d_topdown
 
