@@ -426,7 +426,7 @@ def load_system_config():
                 # 레이더가 보는 범위. ROI 다각형이 없는 카메라(보정값 없음)는 이 범위(와 polygon)로 차로를 정합니다.
                 "zone": {"min_range_m": 0.0, "max_range_m": 200.0, "max_abs_lateral_m": 50.0}
             },
-            # Backreach: 감시 ON일 때 side의 사람·YT(헤드·샤시)와 speeding의 차량 bbox가 다각형 ROI와 겹치면 이벤트(다른 이벤트와 같은 쿨다운·중복 제한).
+            # Backreach와 Apron Backreach는 카메라·이벤트별로 사람과 차량(YT 헤드·샤시 포함)의 쿨다운을 따로 셉니다.
             # 스프레더·컨테이너·탱크는 알람하지 않습니다(BackreachDetector.ALARM_CLASSES).
             # ON·OFF(BackreachSpreaderGate): 화면의 스프레더로 정합니다: side가 ROI 좌우 범위 안의 스프레더를
             # spreader_on_sec(초) 넘게 보면 ON, spreader_miss_frames(추론 프레임)보다 오래 못 보면 OFF.
@@ -4675,7 +4675,7 @@ class BackreachDetector(BaseEventDetector):
     중심점·하단점 기준이 아니고, 오목한 ROI도 그대로 판정합니다. 빈 ROI에서는 이벤트가 없습니다.
     사람·YT는 side, 차량은 speeding(YT 이벤트를 같이 켠 카메라는 모두 topdown)이고 클래스 번호는 topdown 것으로 맞춰
     받습니다(backreach_side_rows).
-    쿨다운(기본 600초)과 같은 객체 중복 제한은 Camera 공통 처리가 다른 이벤트와 똑같이 적용합니다."""
+    사람과 차량(YT 포함)은 각각 기본 600초 동안 재경보를 제한하고, 같은 객체의 중복 경보도 막습니다."""
     gui_name = "BACKREACH"
     # topdown(1280 입력)은 1920 원본을 1280x720으로 줄여 넣는 기준으로 만들어졌습니다.
     # 가로 720으로 받으면 GPU가 줄인 그림을 CPU가 모델에 넣을 때 다시 1280으로 키워 작은 물체를 놓칠 수 있어,
@@ -4707,6 +4707,7 @@ class BackreachDetector(BaseEventDetector):
             if model == SIDE_MODEL and label == "VEHICLE":
                 model = "MAIN_V2"
             triggered.append({
+                'cooldown_group': 'person' if label == 'PERSON' else 'vehicle',
                 'tid': tid,
                 'bbox': box,
                 'frame': frame_copy,
@@ -14608,8 +14609,11 @@ class Camera:
 
                 if tid in self.alerted:
                     self._alerted_seen[tid] = now
-                already = handler.alarm_once_per_object and ename in self.alerted.get(tid, ())
-                cool_key = (ename, tid) if handler.cooldown_per_object else ename
+                # 두 Backreach의 사람·차량은 같은 프레임에서도 서로의 경보를 막지 않습니다.
+                group = ev.get('cooldown_group')
+                alert_key = (ename, group) if group is not None else ename
+                already = handler.alarm_once_per_object and alert_key in self.alerted.get(tid, ())
+                cool_key = (ename, tid) if handler.cooldown_per_object else alert_key
                 if not already and not ev.get('same_person') and (now - self.last_evt_t.get(cool_key, 0) >= cooldown):
                     if ename == YT_ZONE_PERSON_EVENT:
                         handler.on_fired(ev)   # 알람을 낸 사람을 기억해 추적 번호가 바뀌어도 중복 알람 방지
@@ -14767,7 +14771,7 @@ class Camera:
                         event_meta['fullres_dir'] = fullres_dir
 
                     self.recorder.trigger(ename, event_meta=event_meta)
-                    self.alerted.setdefault(tid, set()).add(ename)
+                    self.alerted.setdefault(tid, set()).add(alert_key)
                     self._alerted_seen[tid] = now
                     self.last_evt_t[cool_key] = now
 
@@ -14784,13 +14788,13 @@ class Camera:
                     cooldown_remaining = max(0.0, cooldown - (now - self.last_evt_t.get(cool_key, 0)))
                     reason = "alerted" if already else "same_person" if ev.get('same_person') else "cooldown"
                     # 같은 객체가 ROI에 머무는 동안 프레임마다 같은 줄이 반복되므로, 객체마다 이유가 바뀔 때만 남깁니다.
-                    if self._suppress_logged.get((ename, tid)) != reason:
+                    if self._suppress_logged.get((alert_key, tid)) != reason:
                         if len(self._suppress_logged) > 2000:
                             self._suppress_logged.clear()
-                        self._suppress_logged[(ename, tid)] = reason
+                        self._suppress_logged[(alert_key, tid)] = reason
                         logger.debug(
                             f"[EVENT SUPPRESSED] cam={self.cam_id} ip={self.ip} event={ename} tid={tid} "
-                            f"fid={int(ev.get('fid', fid))} reason={reason} alerted={ename in self.alerted.get(tid, ())} "
+                            f"fid={int(ev.get('fid', fid))} reason={reason} alerted={alert_key in self.alerted.get(tid, ())} "
                             f"cooldown_remaining={cooldown_remaining:.1f}s"
                         )
 
