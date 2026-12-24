@@ -8843,6 +8843,8 @@ class YTDischargeMonitor:
                             logger.info(f"[YT] {self.name} YT{unit.uid} {t - unit.last_seen:.1f}초 동안 안 보이지만 스프레더가 "
                                         f"잠겨 있어 감시 유지(마지막으로 본 자리로 판정)")
                         unit.kept_until = t
+            for unit in self.units[:]:
+                self._replace_departed(unit, t)
             for unit in self.units:
                 if unit.kept_until == t:
                     continue   # 잠김 동안 유지(keep_while_locked)
@@ -9434,6 +9436,27 @@ class YTDischargeMonitor:
                 box = [W / 2.0 + (sp.box[0] - W / 2.0) * k, H / 2.0 + (sp.box[1] - H / 2.0) * k,
                        W / 2.0 + (sp.box[2] - W / 2.0) * k, H / 2.0 + (sp.box[3] - H / 2.0) * k]
                 unit.set_geometry(box, box)
+
+    def _replace_departed(self, new, t):
+        """새로 멈춘 YT(new)의 헤드가 예전 YT의 샤시 자리에 있으면 예전 YT는 떠난 것이므로 지웁니다. 두 대가 같은 자리에 있을 수 없습니다.
+        keep_alive는 그 자리에 보이는 새 YT·짐·스프레더로도 예전 YT를 이어 봐서, 떠난 자리 기준으로 헤드압착이 울렸습니다(5호기 12/24 11:22).
+        새 YT가 멈춘 뒤에도 예전 헤드가 보였으면 지우지 않습니다. 하역 중 헤드가 가려진 YT는 다른 헤드가 그 샤시 위에 멈출 수 없어 그대로 둡니다."""
+        if not new.armed or new.head is None or new.head_seen != t or new.from_container:
+            return
+        center, area = _yt_center(new.head.box), _yt_box_area(new.head.box)
+        for old in self.units[:]:
+            if (old is new or not old.armed or old.from_container or old.armed_at >= new.armed_at
+                    or (old.head_seen is not None and old.head_seen >= new.stop_since)):
+                continue
+            box = old.chassis_box
+            if old.chassis_source == "virtual":   # 짐작한 샤시 길이라 앞뒤 끝 10%는 뒤차 헤드일 수 있어 뺍니다.
+                cut = -0.1 * old.length
+                box = _yt_expand(box, cut if old.axis == 0 else 0.0, cut if old.axis == 1 else 0.0)
+            # 짐의 무늬를 헤드로 잘못 본 작은 상자로는 지우지 않습니다.
+            if not _yt_point_in_box(center, box) or area < 0.6 * _yt_box_area(old.head_box if old.head is not None else new.head.box):
+                continue
+            old.log_restart(t, self.config, f"떠난 YT: 그 샤시 자리에 YT{new.uid} 헤드가 멈춤")
+            self.units.remove(old)
 
     def _match_unit(self, head_box, exclude):
         best, best_dist = None, None
