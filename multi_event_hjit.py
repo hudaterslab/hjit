@@ -9073,8 +9073,10 @@ class YTDischargeMonitor:
                 drop["pass_hit"] = self._pass_chassis(t, heads + chassis, drop, frame_size, containers)
             else:
                 self._pass_chassis(t, heads + chassis, None, frame_size, containers)
-            self.snapshot = {"timestamp": t, "units": [unit.view(t, cfg) for unit in self.units], "drop": drop,
-                             "lane_dir": self.lane_dir, "spreader_roi_active": roi_active}
+            # 화면 스레드가 잠금 없이 읽으므로 다 채운 뒤 한 번에 바꿉니다. 채우는 도중에 공개하면 구역은 켜짐인데 좌표가 없는 상태를
+            # 그리다 프로그램이 꺼집니다(4호기 12/25 14:29).
+            snap = {"timestamp": t, "units": [unit.view(t, cfg) for unit in self.units], "drop": drop,
+                    "lane_dir": self.lane_dir, "spreader_roi_active": roi_active}
             if self.grid is not None and drop is not None and frame_size:
                 if drop.get("vision") is None:
                     if self.vision is not None:
@@ -9083,7 +9085,7 @@ class YTDischargeMonitor:
                     # 같은 기준(감시 중, 샤시가 F에 걸림, 헤드를 본 YT)
                     F = drop.get("box")
                     sec = float(cfg.get("plc_driver_head_sec") or 0)
-                    heads = [yt_unit_head(u) for u in self.snapshot["units"] if F is not None and u["armed"]
+                    heads = [yt_unit_head(u) for u in snap["units"] if F is not None and u["armed"]
                              and u["chassis_source"] != "chassis_only" and _yt_intersection(u["chassis_box"], F) > 0
                              and (sec <= 0 or (u.get("head_seen_ago") is not None and u["head_seen_ago"] <= sec))]
                     if cfg.get("grid_op_from_yt") and cfg.get("grid_entry_state"):
@@ -9104,25 +9106,26 @@ class YTDischargeMonitor:
                     else:
                         self.grid.update_plc(t, drop, heads, frame_size, objects)
                 else:
-                    self.grid.use_unit_heads(self.snapshot["units"])
+                    self.grid.use_unit_heads(snap["units"])
                 self.grid.keep_exit_head()
-                self.grid.add_edge_drivers(self.snapshot["units"])
-                self.snapshot["grid"] = dict(self.grid.view or {}, lines=self._grid_lines(roi=roi_poly), cols=self._grid_cols())
-                self.snapshot["grid_zones"] = self.grid.zones(drop)
-                for u in self.snapshot["units"]:
+                self.grid.add_edge_drivers(snap["units"])
+                snap["grid"] = dict(self.grid.view or {}, lines=self._grid_lines(roi=roi_poly), cols=self._grid_cols())
+                snap["grid_zones"] = self.grid.zones(drop)
+                for u in snap["units"]:
                     if u["uid"] in nomap:
                         u.update(nomap=True, hds_band=self.grid.hds_band(*self.grid._ground_lane(u["chassis_box"], cells=True)))
             elif self.grid is not None and frame_size:
                 # 낙하 창 정보가 없는 프레임(PLC·영상 상태 없음)도 격자 선은 그림(12/10 사용자)
                 self.grid._scale(frame_size)
-                self.snapshot["grid"] = {"lines": self._grid_lines(roi=roi_poly)}
+                snap["grid"] = {"lines": self._grid_lines(roi=roi_poly)}
             if self.view_grid is not None and frame_size:
                 g = self.view_grid
                 g._scale(frame_size)
-                self.snapshot["grid_view"] = self._grid_lines(g, roi_poly)
-                for u in self.snapshot["units"]:
+                snap["grid_view"] = self._grid_lines(g, roi_poly)
+                for u in snap["units"]:
                     if roi_active and u["armed"]:
                         u["hds_band"] = g.hds_band(*g._ground_lane(u["chassis_box"], cells=True))
+            self.snapshot = snap
             return self.snapshot
 
     def _nomap_units(self, drop, roi_active):
