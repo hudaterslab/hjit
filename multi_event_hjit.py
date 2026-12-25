@@ -8873,6 +8873,7 @@ class YTDischargeMonitor:
                 if self.grid is not None:
                     self.grid.update(t, drop, objects, frame_size)   # 켜는 시점(open·hds_open)과 칸 구역
                 self.vision.chain_hit(t, drop)
+            nomap = self._nomap_units(drop, roi_active)
             proxy = self._usable_proxy(frame_size) if drop is None and target is None and frame_size else None
             locked = cfg["keep_while_locked"] and plc is not None and plc["spreader_twistLock"] is True
             for unit in self.units:
@@ -8916,9 +8917,14 @@ class YTDischargeMonitor:
                     # 짐을 집거나 내릴 때 스프레더에 가려도 감시 유지. 다른 물체로는 유지하지 않음(지나가는 차).
                     if unit.armed and any(_yt_point_in_box(_yt_center(sp.box), unit.chassis_box) for sp in spreaders):
                         unit.last_seen = t
+                elif unit.uid in nomap:
+                    unit.track_container(containers, spreaders, t, cfg)
+                    unit.spreader_over = present
                 elif unit.armed and drop is not None:
                     if drop.get("vision") is None:   # 영상 크레인 상태는 헤드압착을 상태가 직접 셈(vision_hit)
                         unit.check_drop(drop, t, cfg, self._head_owner(unit, t, cfg), heads)
+                    else:   # 지도에 없는 차선에서 세던 값(_nomap_units)은 이어 쓰지 않음
+                        unit.container = unit.container_seen = unit.evaluation = unit.dev_since = None
                 elif unit.armed and proxy:
                     unit.check_drop(self._spreader_drop(unit, spreaders, t, proxy, frame_size, cfg), t, cfg)
                 elif unit.armed:
@@ -8987,6 +8993,9 @@ class YTDischargeMonitor:
                 self.grid.add_edge_drivers(self.snapshot["units"])
                 self.snapshot["grid"] = dict(self.grid.view or {}, lines=self._grid_lines(roi=roi_poly), cols=self._grid_cols())
                 self.snapshot["grid_zones"] = self.grid.zones(drop)
+                for u in self.snapshot["units"]:
+                    if u["uid"] in nomap:
+                        u.update(nomap=True, hds_band=self.grid.hds_band(*self.grid._ground_lane(u["chassis_box"], cells=True)))
             elif self.grid is not None and frame_size:
                 # 낙하 창 정보가 없는 프레임(PLC·영상 상태 없음)도 격자 선은 그림(12/10 사용자)
                 self.grid._scale(frame_size)
@@ -8999,6 +9008,17 @@ class YTDischargeMonitor:
                     if roi_active and u["armed"]:
                         u["hds_band"] = g.hds_band(*g._ground_lane(u["chassis_box"], cells=True))
             return self.snapshot
+
+    def _nomap_units(self, drop, roi_active):
+        """(인천, 12/25) 착지 지도(vision_map)에 없는 차선에 선 감시 중 YT 번호. 인천 지도는 착지 표본이 모자란 차선이 비어 있어, 그 차선만
+        지도가 없을 때처럼 컨테이너 추적으로 봅니다. 스프레더가 지도에 있는 차선에서 작업 중이면 비웁니다. 지도에 있는 차선은 평택과 같습니다."""
+        vs = (drop or {}).get("vision")
+        g = self.grid
+        if vs is None or vs["lane"] is not None or not roi_active or g is None or g.W is None:
+            return set()
+        known = {tuple(g._ground_lane(box, cells=True)) for ln in self.vision.lanes for box in ln["landing"].values()}
+        return {u.uid for u in self.units if u.armed and not u.from_container and not u.from_spreader
+                and tuple(g._ground_lane(u.chassis_box, cells=True)) not in known}
 
     def _plc_state(self, t, plc, lane):
         """PLC 값으로 영상 크레인 상태 이름(VisionCraneState)을 정해 격자 상태 흐름에 넣을 vision 꼴 dict(12/13 밤 사용자).
@@ -9901,7 +9921,9 @@ class YTZonePersonDetector(_YTDetectorBase):
         if snapshot.get("spreader_roi_active") is False:
             return []
         if snapshot.get("grid_zones") is not None:
-            return snapshot["grid_zones"]   # 격자 칸 구역(YTGridZones): 켜는 시점·하차·차 진행 차로까지 정해 둠
+            # 격자 칸 구역(YTGridZones): 켜는 시점·하차·차 진행 차로까지 정해 둠. 지도에 없는 차선의 YT만 예전 구역을 더함(_nomap_units)
+            rest = [u for u in snapshot["units"] if u.get("nomap")]
+            return snapshot["grid_zones"] + (self.zone_shapes({"units": rest, "lane_dir": snapshot.get("lane_dir")}) if rest else [])
         zones = self.danger_zones(snapshot)
         lane = snapshot.get("lane_dir")
         return ([(where, yt_lane_polygon(zone, lane, where.get("hds_band"))) for where, zone in zones]
