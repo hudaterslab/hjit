@@ -4745,6 +4745,17 @@ class ApronHatchTransfer:
     RISE_RATIO = 1.15
     HATCH_TOL = 0.03
     MIN_WIDTH_1280 = 30
+    # 배 위 컨테이너·덮개 화물을 해치로 잘못 보는 일이 잦아(12/25), 배에서 오는 해치는 Apron에 이 시간 넘게 걸쳐 있어야 켭니다.
+    ENTER_SEC = 1.0
+    LOST_SEC = 15.0       # Backreach 밖에서 해치 없이 스프레더만 보이면 끄는 시간
+    SHIP_LOST_SEC = 10.0  # 배 쪽 절반에서 마지막으로 본 해치가 계속 안 보이면 끄는 시간
+    # 높이로 보는 들림(12/25): 위에서 보면 스프레더는 높이 올라올수록 길어 보입니다. 배에서 해치를 문 스프레더와 해치가 같은 비율로
+    # 커지면 Apron에 닿기 전에 켭니다. 스프레더 실제 길이(20ft 6.06m, 40ft 12.19m)를 자로 써서 컨테이너를 해치로 본 상자를 뺍니다.
+    LIFT_WINDOW_SEC = 12.0
+    LIFT_HOLD_SEC = 0.6
+    LIFT_RATIO = 1.15
+    LIFT_SHAPE_TOL = 0.15   # 해치 길이 ÷ 스프레더 길이가 이만큼 넘게 바뀌면 함께 올라온 것이 아님
+    LIFT_WIDTH_40FT_M = 9.0
     # 높은 스프레더가 바닥 차선보다 왼쪽으로 밀리는 화각 보정. 빈손으로 새로 켤 때만 사용합니다.
     LOW_HEIGHT_1280 = 160
     LEFT_SHIFT_PER_PX = 3.0
@@ -4784,8 +4795,10 @@ class ApronHatchTransfer:
         self.crossed = self.landed_side = self.saw_backreach = False
         self.check_left = False
         self.history = {}
+        self.lift = deque()
+        self.lift_since = None
         self.other_tids = set()
-        self.base = self.hold = None
+        self.base = self.hold = self.lost_from = None
         self.start_heights = (None, None)
         self.returned_to_ship = False
 
@@ -4829,9 +4842,54 @@ class ApronHatchTransfer:
         s0, h0 = self.start_heights
         self.lengths = (sh, hh, sh / s0 if sh and s0 else None, hh / h0 if hh and h0 else None)
 
+    @staticmethod
+    def _hatch_size(sp, box):
+        """스프레더 길이를 자로 쓴 상자의 실제 크기 (20ft 스프레더인지, 길이 m, 폭 m)."""
+        length = float(sp[3] - sp[1])
+        is_20ft = length / float(sp[2] - sp[0]) < 2.3   # 상자 길이/폭: 20ft 약 1.4~1.6, 40ft 약 2.9~3.9
+        meter = length / (6.06 if is_20ft else 12.19)
+        return is_20ft, float(box[3] - box[1]) / meter, float(box[2] - box[0]) / meter
+
+    def _hatch_sized(self, sp, box, width_40ft=7.0):
+        """20ft 스프레더에 물린 상자는 길이로, 40ft는 해치와 길이가 같아 폭으로 컨테이너와 가립니다."""
+        is_20ft, length, wide = self._hatch_size(sp, box)
+        return (length >= 10.0 and wide >= 4.5) if is_20ft else wide >= width_40ft
+
+    def _lifted(self, now, boxes, sp, contour, width):
+        """배 쪽에서 스프레더와 해치가 함께 올라오면 그 해치 번호."""
+        while self.lift and now - self.lift[0][0] > self.LIFT_WINDOW_SEC:
+            self.lift.popleft()
+        middle = (contour[:, 0].min() + contour[:, 0].max()) / 2
+        if sp is None or sp[2] - sp[0] < self.MIN_WIDTH_1280 * width / 1280 or _yt_center(sp)[0] <= middle:
+            self.lift_since = None
+            return None
+        held = [(tid, b) for tid, b in boxes.items() if _yt_point_in_box(_yt_center(sp), b)]
+        if not held:
+            self.lift_since = None
+            return None
+        tid, box = max(held, key=lambda x: (x[1][2] - x[1][0]) * (x[1][3] - x[1][1]))
+        sh, hh = self._height(sp), self._height(box)
+        self.lift.append((now, sh, hh))
+        _, low_sh, low_hh = min(self.lift, key=lambda x: x[1])
+        lifted = (sp[2] < width * 0.997 and self._hatch_sized(sp, box, self.LIFT_WIDTH_40FT_M)
+                  and sh >= self.LIFT_RATIO * low_sh and abs((hh / sh) / (low_hh / low_sh) - 1) <= self.LIFT_SHAPE_TOL)
+        if not lifted:
+            self.lift_since = None
+            return None
+        self.lift_since = now if self.lift_since is None else self.lift_since
+        return tid if now - self.lift_since >= self.LIFT_HOLD_SEC else None
+
     def _motion(self, now, boxes, sp, contour, width):
         """2초 안에 같은 해치가 들리거나 차선 쪽으로 이동하면 운반 방향을 정합니다."""
         middle = (contour[:, 0].min() + contour[:, 0].max()) / 2
+        tid = self._lifted(now, boxes, sp, contour, width) if self.state == self.IDLE else None
+        if tid is not None:
+            low, box = min(self.lift, key=lambda x: x[1]), boxes[tid]
+            self._set(self.TO_LAND, f"해치 들림(높이 {self._height(sp) / low[1]:.2f}배)")
+            self.start_heights = low[1:]
+            self.tid = tid
+            self.crossed = box_overlaps_polygon(box, contour)
+            return box
         self.history = {tid: h for tid, h in self.history.items() if now - h[-1][0] <= self.MISS_SEC}
         for tid, box in boxes.items():
             recent = self.history.setdefault(tid, deque())
@@ -4855,6 +4913,20 @@ class ApronHatchTransfer:
             to_land = dx < 0 if in_lane and moved else from_ship
             if to_land and self.state != self.IDLE:
                 continue
+            if to_land:
+                # 스프레더가 물고 있는 해치가 Apron에 끊기지 않고 걸쳐 있을 때만 켭니다. 배 위에서만 움직인 상자로는 켜지 않습니다.
+                since = now
+                for t, b, _ in reversed(recent):
+                    if not box_overlaps_polygon(b, contour):
+                        break
+                    since = t
+                if (now - since < self.ENTER_SEC or sp is None or not _yt_point_in_box(_yt_center(sp), box)
+                        or not self._hatch_sized(sp, box)):
+                    continue
+            elif x0 >= middle:
+                continue   # Backreach에서 나온 해치가 아니라 배 쪽에서 되돌아가는 짐
+            elif not raised and not in_lane and (sp is None or not _yt_point_in_box(_yt_center(sp), box)):
+                continue   # 스프레더가 없는데 바닥 해치 상자만 흔들린 것
             reason = "해치 들림" if raised else f"해치 이동 dx={dx:.1f}"
             self._set(self.TO_LAND if to_land else self.TO_SHIP, reason)
             self.start_heights = (recent[0][2], self._height(base))
@@ -4946,6 +5018,22 @@ class ApronHatchTransfer:
         self.lengths = (sh, hh, ratio, hh / self.base[1])
         return self._held(now, ratio >= self.RISE_RATIO, self.RISE_SEC)
 
+    def _lost(self, now, boxes, sp, box, contour, left):
+        """따라가던 해치를 놓친 채 남은 감시를 끕니다. 스프레더가 화면 왼쪽(Backreach)에 있는 동안은 해치가 안 보여도 유지합니다."""
+        if box is not None or left or (sp is not None and any(_yt_boxes_touch(sp, b) for b in boxes.values())):
+            self.lost_from = None
+            return False
+        if sp is not None:
+            self.lost_from = now if self.lost_from is None else self.lost_from
+            if now - self.lost_from >= self.LOST_SEC:
+                self._set(self.IDLE, "해치 없이 스프레더만 15초")
+                return True
+        middle = (contour[:, 0].min() + contour[:, 0].max()) / 2
+        if self._cx(self.last_box) > middle and now - self.last_seen >= self.SHIP_LOST_SEC:
+            self._set(self.IDLE, "배 쪽에서 해치 사라짐 10초")
+            return True
+        return False
+
     def update(self, now, tracks, roi, width):
         """실제 새로 추론한 1번 프레임만 사용합니다. 미검출과 카메라 수신 중단을 구분합니다."""
         if not TOPDOWN_HAS_HATCH:
@@ -4999,13 +5087,16 @@ class ApronHatchTransfer:
             self.last_box, self.last_seen = box, now
             self.other_tids = set(boxes) - {self.tid}
             self._measure(sp, box)
-        # 살짝 들었다가 제자리에 다시 놓은 해치: 해치는 마지막 자리에 보이는데 빈 스프레더만 차선에 3초 있으면 끕니다.
+        if self._lost(now, boxes, sp, box, contour, left):
+            return
+        # 살짝 들었다가 제자리에 다시 놓은 해치: 해치는 마지막 자리에 보이는데 빈 스프레더만 차선이나 배 쪽에 3초 있으면 끕니다.
         # 해치가 안 보이거나 스프레더에 닿아 있으면(매달림) 끄지 않습니다.
         if not self.landed_side:
-            apart = (inside and any(calculate_iou(b, self.last_box) >= 0.5 for b in boxes.values())
+            away = sp is not None and (inside or _yt_center(sp)[0] >= contour[:, 0].max())
+            apart = (away and any(calculate_iou(b, self.last_box) >= 0.5 for b in boxes.values())
                      and not any(_yt_boxes_touch(sp, b) for b in boxes.values()))
             if self._held(now, apart if sp is not None and boxes else None, self.PUT_BACK_SEC):
-                self._set(self.IDLE, "해치 제자리·빈 스프레더 Apron 3초")
+                self._set(self.IDLE, "해치 제자리·빈 스프레더 이탈 3초")
                 return
         if box is not None:
             if box_overlaps_polygon(box, contour):
