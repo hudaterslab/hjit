@@ -2756,13 +2756,16 @@ class VideoRecorder:
     def update(self, frame, infer_meta=None, timestamp=None):
         if frame is None: return
         ts = time.time() if timestamp is None else timestamp
-        item = (frame.copy(), infer_meta, ts)
+        # 추론 기록은 화면이 올 때마다 한 줄씩 미리 글자로 바꿔 둡니다. 이벤트 순간에 앞 120초치(약 36MB)를 한꺼번에 바꾸면
+        # 그동안(2초 남짓) 파이썬이 묶여 화면 처리와 감지가 초당 1~2장으로 떨어지고 관제 영상도 그만큼 비었습니다(12/25).
+        infer_line = self._encode_inference(infer_meta)
+        item = (frame.copy(), infer_line, ts)
         with self.lock:
             self.buffer.append(item)
             while self.buffer and self.buffer[0][2] < ts - self.pre_sec - 2.0:
                 self.buffer.popleft()
-            if self.analysis_pre > self.pre_sec and infer_meta is not None and infer_meta.get("events") != [SPEEDING_EVENT]:
-                self.infer_history.append((ts, infer_meta))
+            if self.analysis_pre > self.pre_sec and infer_line is not None and infer_meta.get("events") != [SPEEDING_EVENT]:
+                self.infer_history.append((ts, infer_line))
             while self.infer_history and self.infer_history[0][0] < ts - self.analysis_pre - 2.0:
                 self.infer_history.popleft()
             if not self.clips:
@@ -2794,7 +2797,7 @@ class VideoRecorder:
             if event_name != SPEEDING_EVENT and self.infer_history:
                 # 관제 화면과 짝이 있는 행은 _write_entry에서 한 번만 씁니다. 겹치는 이벤트도 각자 자릅니다.
                 first_video_ts = pre_frames[0][2] if pre_frames else now
-                clip["past_infer"] = [(ts, rec) for ts, rec in self.infer_history
+                clip["past_infer"] = [(ts, line) for ts, line in self.infer_history
                                       if now - self.analysis_pre <= ts < first_video_ts]
             self.clips.append(clip)
             self.write_queue.put(("__clip_start__", clip, pre_frames))
@@ -2884,26 +2887,37 @@ class VideoRecorder:
                  "infer_frames": 0, "infer_first": None, "infer_last": None,
                  "writer": cv2.VideoWriter(stem + ".mp4v.mp4", cv2.VideoWriter_fourcc(*'mp4v'), fps, (w, h))}
         try:
-            state["infer_log"] = open(state["infer_log_path"], 'w', encoding='utf-8')
+            state["infer_log"] = open(state["infer_log_path"], 'wb')
         except OSError as e:
             logger.error(f"[VIDEO] 추론 기록 열기 실패 {state['infer_log_path']}: {e}")
-        for ts, rec in clip.pop("past_infer", ()):
-            self._write_inference(state, rec, ts, None)
+        for ts, line in clip.pop("past_infer", ()):
+            self._write_inference(state, line, ts, None)
         return state
 
     @staticmethod
-    def _write_inference(state, infer_meta, ts, video_index):
-        """관제 영상보다 앞선 행의 video_frame_index는 null. 원본 대조에는 frame_timing의 PTS를 씁니다."""
-        if not state["infer_log"] or infer_meta is None:
-            return
-        record = dict(infer_meta, video_frame_index=video_index)
-        if state["clip"]["event"] != SPEEDING_EVENT:
-            record.update(infer_frame_index=state["infer_frames"],
-                          event_offset_sec=round(ts - state["clip"]["time"], 4))
+    def _encode_inference(infer_meta):
+        """추론 기록 한 화면을 JSON 한 줄(UTF-8, 끝의 } 뺌)로 바꿉니다. 영상 순번·이벤트 시각은 _write_inference가 이어 붙입니다."""
+        if not infer_meta:
+            return None
         try:
-            state["infer_log"].write(json.dumps(to_json_safe(record), ensure_ascii=False) + "\n")
-        except (OSError, TypeError, ValueError) as e:
-            logger.error(f"[VIDEO] 추론 기록 저장 실패 {state['infer_log_path']} fid={record.get('fid')}: {e}")
+            return json.dumps(to_json_safe(infer_meta), ensure_ascii=False).encode("utf-8")[:-1]
+        except (TypeError, ValueError, RecursionError) as e:
+            logger.error(f"[VIDEO] 추론 기록 변환 실패 fid={infer_meta.get('fid')}: {e}")
+            return None
+
+    @staticmethod
+    def _write_inference(state, infer_line, ts, video_index):
+        """관제 영상보다 앞선 행의 video_frame_index는 null. 원본 대조에는 frame_timing의 PTS를 씁니다."""
+        if not state["infer_log"] or infer_line is None:
+            return
+        extra = {"video_frame_index": video_index}
+        if state["clip"]["event"] != SPEEDING_EVENT:
+            extra.update(infer_frame_index=state["infer_frames"],
+                         event_offset_sec=round(ts - state["clip"]["time"], 4))
+        try:
+            state["infer_log"].write(b"%b, %b\n" % (infer_line, json.dumps(extra)[1:].encode("ascii")))
+        except (OSError, ValueError) as e:
+            logger.error(f"[VIDEO] 추론 기록 저장 실패 {state['infer_log_path']} 행={state['infer_frames']}: {e}")
             return
         if not state["infer_frames"]:
             state["infer_first"] = ts
@@ -2912,11 +2926,11 @@ class VideoRecorder:
 
     def _write_entry(self, entry, item):
         """구간에 화면 한 장을 씁니다. 파일은 첫 화면이 올 때 엽니다."""
-        frame, infer_meta, ts = item
+        frame, infer_line, ts = item
         if entry["state"] is None:
             entry["state"] = self._open_clip(entry["clip"], frame, entry["fps"])
         state = entry["state"]
-        self._write_inference(state, infer_meta, ts, state["frames"])
+        self._write_inference(state, infer_line, ts, state["frames"])
         state["writer"].write(frame)
         state["frames"] += 1
         state["ts"].append(ts)
