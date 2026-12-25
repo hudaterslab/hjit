@@ -5140,6 +5140,8 @@ class ApronBackreachDetector(BackreachDetector):
         transfer.update(kwargs.get("infer_time"), kwargs.get("topdown_tracks"), self.roi_poly, frame.shape[1])
         if not transfer.on:
             return []
+        # 안전콘 같은 낮은 점수의 사람으로 오알람이 나지 않게, 사람은 YT와 같은 0.5점부터 봅니다(2026-12-25).
+        kwargs["topdown_tracks"] = yt_topdown_rows(kwargs.get("topdown_tracks"))
         events = super().process(tracks, track_map, frame, fid, backreach_on=1,
                                  signal_generation=transfer.generation, person_model=TOPDOWN_MODEL, **kwargs)
         for event in events:
@@ -5514,7 +5516,7 @@ class TopdownDetector(BaseEventDetector):
 
 
 def yt_topdown_rows(rows):
-    """공유 모델에서 YT에만 평택의 PERSON 기준을 적용합니다. 검출과 트랙 모두 마지막 두 열이 점수, 클래스입니다."""
+    """공유 모델에서 YT와 Apron Backreach에만 PERSON 0.5 기준을 적용합니다. 검출과 트랙 모두 마지막 두 열이 점수, 클래스입니다."""
     if rows is None or not len(rows):
         return rows
     rows = np.asarray(rows)
