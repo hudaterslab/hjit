@@ -14111,6 +14111,7 @@ class Camera:
     def __init__(self, ip, conf, det_main_v2, det_face, det_plate, cam_id,
                  det_topdown=None, radar_provider=None, backreach_gate=None):
         self.ip = ip
+        self._draw_error_logged = -float("inf")   # 화면 그리기 오류를 마지막으로 남긴 시각(draw_safe)
         self.camera_key = ip
         self.conf = conf
         self.cam_id = cam_id
@@ -15188,6 +15189,16 @@ class Camera:
         zone_handler = self.handlers.get(YT_ZONE_PERSON_EVENT)
         return zone_handler.zone_shapes(self.yt_monitor.snapshot) if zone_handler is not None else []
 
+    def draw_safe(self, fr, *args, **kwargs):
+        """draw에서 오류가 나면 상자·구역 없는 그림을 그대로 냅니다. 화면 때문에 감시·녹화가 멈추지 않게 합니다."""
+        try:
+            return self.draw(None if fr is None else fr.copy(), *args, **kwargs)
+        except Exception as e:
+            if time.monotonic() - self._draw_error_logged >= 10.0:
+                self._draw_error_logged = time.monotonic()
+                logger.error(f"[화면 그리기 오류, 계속 실행] CAM:{self.cam_id}({self.ip}) {e}\n{traceback.format_exc()}")
+            return np.zeros((360, 640, 3), dtype=np.uint8) if fr is None else fr.copy()
+
     def draw(self, fr, t_main, t_topdown, alarms, connected=True, inference_shape=None, for_record=False):
         """카메라 한 대의 화면(박스·ROI·상태 글자)을 그립니다.
 
@@ -16208,208 +16219,217 @@ def main():
     try:
         psutil.cpu_percent(interval=None)
 
+        loop_error_logged = 0.0
         while True:
-            start_time = time.time()
+            try:
+                start_time = time.time()
 
-            if output_cleanup_interval_sec > 0 and (start_time - last_output_cleanup_time) >= output_cleanup_interval_sec:
-                run_output_retention_cleanup(output_retention_days)
-                last_output_cleanup_time = start_time
+                if output_cleanup_interval_sec > 0 and (start_time - last_output_cleanup_time) >= output_cleanup_interval_sec:
+                    run_output_retention_cleanup(output_retention_days)
+                    last_output_cleanup_time = start_time
 
-            if loop_count > 0 and loop_count % 45 == 0 and os.path.exists(config_file):
-                current_mtime = os.path.getmtime(config_file)
-                if current_mtime > last_config_mtime:
-                    try:
-                        with open(config_file, 'r', encoding='utf-8') as f:
-                            new_configs = json.load(f)
-                        # 새로 추가된 이벤트(과속·Backreach·YT)가 쓰는 모델을 먼저 올립니다.
-                        for events in configured_camera_events(new_configs):
-                            load_event_models(events)
-                        for c in cams:
-                            if c.ip in new_configs:
-                                c.update_config(new_configs[c.ip])
-                                if c.det_main_v2 is None and "MAIN_V2" in event_model_keys(c.events):
-                                    c.det_main_v2 = event_models.get("MAIN_V2")
-                        last_config_mtime = current_mtime
-                    except Exception as e:
-                        logger.error(f"cameras.json 다시 읽기 실패: {e}")
+                if loop_count > 0 and loop_count % 45 == 0 and os.path.exists(config_file):
+                    current_mtime = os.path.getmtime(config_file)
+                    if current_mtime > last_config_mtime:
+                        try:
+                            with open(config_file, 'r', encoding='utf-8') as f:
+                                new_configs = json.load(f)
+                            # 새로 추가된 이벤트(과속·Backreach·YT)가 쓰는 모델을 먼저 올립니다.
+                            for events in configured_camera_events(new_configs):
+                                load_event_models(events)
+                            for c in cams:
+                                if c.ip in new_configs:
+                                    c.update_config(new_configs[c.ip])
+                                    if c.det_main_v2 is None and "MAIN_V2" in event_model_keys(c.events):
+                                        c.det_main_v2 = event_models.get("MAIN_V2")
+                            last_config_mtime = current_mtime
+                        except Exception as e:
+                            logger.error(f"cameras.json 다시 읽기 실패: {e}")
 
-            loop_count += 1
-            if start_time - trigger_checked >= 1.0:
-                trigger_checked = start_time
-                report_yt_event(cams)        # YT 신고(ythead·ythds 파일)
+                loop_count += 1
+                if start_time - trigger_checked >= 1.0:
+                    trigger_checked = start_time
+                    report_yt_event(cams)        # YT 신고(ythead·ythds 파일)
 
-            if loop_count % fps_calc_interval == 0:
-                cpu_usage = psutil.cpu_percent(interval=None)
+                if loop_count % fps_calc_interval == 0:
+                    cpu_usage = psutil.cpu_percent(interval=None)
 
-                if dynamic_cpu_adjust:
-                    if cpu_usage < 75:
-                        target_fps = min(sys_target_fps, target_fps + 1.0)
-                    elif cpu_usage > 90:
-                        target_fps = max(8.0, target_fps - 1.0)
-                else:
-                    target_fps = sys_target_fps
+                    if dynamic_cpu_adjust:
+                        if cpu_usage < 75:
+                            target_fps = min(sys_target_fps, target_fps + 1.0)
+                        elif cpu_usage > 90:
+                            target_fps = max(8.0, target_fps - 1.0)
+                    else:
+                        target_fps = sys_target_fps
 
-                # 계산된 타겟 FPS를 상태 객체에 담아 워커 스레드들과 동기화
-                system_runtime_state["target_fps"] = target_fps
+                    # 계산된 타겟 FPS를 상태 객체에 담아 워커 스레드들과 동기화
+                    system_runtime_state["target_fps"] = target_fps
 
-            if loop_count % 300 == 0:
-                gc.collect()
-                log_disk_health([("event_root", EVENT_ROOT_DIR), ("log_dir", LOG_DIR)])
+                if loop_count % 300 == 0:
+                    gc.collect()
+                    log_disk_health([("event_root", EVENT_ROOT_DIR), ("log_dir", LOG_DIR)])
 
-            # ---------------------------------------------------------
-            # Stage 1 (Producer): 프레임 캡처 및 버퍼 공급
-            # ---------------------------------------------------------
-            for worker in camera_workers:
-                fr, fid, connected, source_fr = worker.cam.process_frame(include_source=True)
-                last_fid = last_processed_fids.get(worker.cam.ip, -1)
-                if fid != last_fid:
-                    # 원본은 GUI 화면용입니다.
-                    worker.frame_buffer.put((fr, fid, connected, source_fr if is_gui_mode else None))
-                    last_processed_fids[worker.cam.ip] = fid
+                # ---------------------------------------------------------
+                # Stage 1 (Producer): 프레임 캡처 및 버퍼 공급
+                # ---------------------------------------------------------
+                for worker in camera_workers:
+                    fr, fid, connected, source_fr = worker.cam.process_frame(include_source=True)
+                    last_fid = last_processed_fids.get(worker.cam.ip, -1)
+                    if fid != last_fid:
+                        # 원본은 GUI 화면용입니다.
+                        worker.frame_buffer.put((fr, fid, connected, source_fr if is_gui_mode else None))
+                        last_processed_fids[worker.cam.ip] = fid
 
-            # ---------------------------------------------------------
-            # Stage 2 (Consumer): 최신 결과 회수, 마스킹 스냅샷, 및 최적화 렌더링
-            # ---------------------------------------------------------
-            final_imgs = []
-            gui_updated = False
-            now_time = time.time()
+                # ---------------------------------------------------------
+                # Stage 2 (Consumer): 최신 결과 회수, 마스킹 스냅샷, 및 최적화 렌더링
+                # ---------------------------------------------------------
+                final_imgs = []
+                gui_updated = False
+                now_time = time.time()
 
-            roi_snapshot_refresh_cctv_ids = health_daemon.get_roi_snapshot_refresh_cctv_ids()
-            refreshed_cctv_ids = set()
+                roi_snapshot_refresh_cctv_ids = health_daemon.get_roi_snapshot_refresh_cctv_ids()
+                refreshed_cctv_ids = set()
 
-            for idx, worker in enumerate(camera_workers):
-                c = worker.cam
-                res = worker.result_buffer.get()
+                for idx, worker in enumerate(camera_workers):
+                    c = worker.cam
+                    res = worker.result_buffer.get()
 
-                if res is None:
-                    # 카메라 연결 재시도 중에는 워커에 새 프레임이 오지 않습니다. 시도가 멎으면 기존 감시를 적용합니다.
-                    if (not c.reader.connected and time.monotonic() - getattr(c.reader, "_last_attempt_mono", -float("inf"))
-                            < WATCHDOG_TIMEOUT):
-                        last_worker_active_times[c.ip] = now_time
-                    # 좀비 스레드(Deadlock) 감지 및 핫스왑 복구
-                    if (now_time - last_worker_active_times.get(c.ip, now_time)) > WATCHDOG_TIMEOUT:
-                        logger.error(f"🚨 [WATCHDOG] CAM:{c.cam_id}({c.ip}) 스레드 데드락(Zombie) 감지! 핫스왑(Hot-Swap) 복구를 진행합니다.")
+                    if res is None:
+                        # 카메라 연결 재시도 중에는 워커에 새 프레임이 오지 않습니다. 시도가 멎으면 기존 감시를 적용합니다.
+                        if (not c.reader.connected and time.monotonic() - getattr(c.reader, "_last_attempt_mono", -float("inf"))
+                                < WATCHDOG_TIMEOUT):
+                            last_worker_active_times[c.ip] = now_time
+                        # 좀비 스레드(Deadlock) 감지 및 핫스왑 복구
+                        if (now_time - last_worker_active_times.get(c.ip, now_time)) > WATCHDOG_TIMEOUT:
+                            logger.error(f"🚨 [WATCHDOG] CAM:{c.cam_id}({c.ip}) 스레드 데드락(Zombie) 감지! 핫스왑(Hot-Swap) 복구를 진행합니다.")
 
-                        worker.running = False
-                        c.reader.running = False
-                        c.recorder.running = False
-                        worker.join(timeout=1.0)
+                            worker.running = False
+                            c.reader.running = False
+                            c.recorder.running = False
+                            worker.join(timeout=1.0)
 
-                        conf = camera_configs.get(c.ip, c.conf)
-                        new_cam = make_camera(c.ip, conf, c.cam_id)
-                        new_worker = CameraWorker(new_cam)
-                        new_worker.start()
+                            conf = camera_configs.get(c.ip, c.conf)
+                            new_cam = make_camera(c.ip, conf, c.cam_id)
+                            new_worker = CameraWorker(new_cam)
+                            new_worker.start()
 
-                        camera_workers[idx] = new_worker
-                        for i_cam, old_cam in enumerate(cams):
-                            if old_cam.ip == c.ip:
-                                cams[i_cam] = new_cam
-                                break
+                            camera_workers[idx] = new_worker
+                            for i_cam, old_cam in enumerate(cams):
+                                if old_cam.ip == c.ip:
+                                    cams[i_cam] = new_cam
+                                    break
 
-                        health_daemon.cams = cams
+                            health_daemon.cams = cams
 
-                        last_worker_active_times[c.ip] = time.time()
-                        last_processed_fids[c.ip] = -1
-                        logger.info(f"✅ [WATCHDOG] CAM:{c.cam_id}({c.ip}) 핫스왑 복구 완료. 모니터링을 재개합니다.")
+                            last_worker_active_times[c.ip] = time.time()
+                            last_processed_fids[c.ip] = -1
+                            logger.info(f"✅ [WATCHDOG] CAM:{c.cam_id}({c.ip}) 핫스왑 복구 완료. 모니터링을 재개합니다.")
 
-                    if is_gui_mode: final_imgs.append(last_rendered_frames[c.ip])
-                    continue
+                        if is_gui_mode: final_imgs.append(last_rendered_frames[c.ip])
+                        continue
 
-                # 정상 수신 시 활성 시간 갱신
-                last_worker_active_times[c.ip] = now_time
-                fr, fid, connected, t_main, t_topdown, alarms, new_events, infer_meta, source_fr = res
+                    # 정상 수신 시 활성 시간 갱신
+                    last_worker_active_times[c.ip] = now_time
+                    fr, fid, connected, t_main, t_topdown, alarms, new_events, infer_meta, source_fr = res
 
-                # 개별 카메라 1시간 타이머 검사
-                cctv_id_text = str(c.cam_id)
-                force_camera_snapshot = cctv_id_text in roi_snapshot_refresh_cctv_ids
-                periodic_roi_snapshot_due = (now_time - last_roi_snapshot_times.get(c.ip, 0.0)) >= roi_snapshot_interval
+                    # 개별 카메라 1시간 타이머 검사
+                    cctv_id_text = str(c.cam_id)
+                    force_camera_snapshot = cctv_id_text in roi_snapshot_refresh_cctv_ids
+                    periodic_roi_snapshot_due = (now_time - last_roi_snapshot_times.get(c.ip, 0.0)) >= roi_snapshot_interval
 
-                if connected and fr is not None and (periodic_roi_snapshot_due or force_camera_snapshot):
-                    # 과속 카메라는 메인 모델 트랙, Backreach·YT 카메라는 topdown 트랙(사람·차량 포함)으로 얼굴·번호판을 가립니다.
-                    snapshot_tracks = np.concatenate([np.asarray(t_main, dtype=float).reshape(-1, 7),
-                                                      topdown_privacy_tracks(t_topdown)])
-                    blurred_snap, _ = c.apply_privacy_blur(fr.copy(), snapshot_tracks, blur_face=True, blur_plate=True)
-                    c._ensure_roi(blurred_snap)
-                    snap_img = create_roi_snapshot(c, blurred_snap)
-                    h, w = snap_img.shape[:2]
-                    roi_info = {"roi_poly_norm": control_roi_poly_norm(c.conf), "roi_lines_norm": c.roi_lines_norm}
+                    if connected and fr is not None and (periodic_roi_snapshot_due or force_camera_snapshot):
+                        # 과속 카메라는 메인 모델 트랙, Backreach·YT 카메라는 topdown 트랙(사람·차량 포함)으로 얼굴·번호판을 가립니다.
+                        snapshot_tracks = np.concatenate([np.asarray(t_main, dtype=float).reshape(-1, 7),
+                                                          topdown_privacy_tracks(t_topdown)])
+                        blurred_snap, _ = c.apply_privacy_blur(fr.copy(), snapshot_tracks, blur_face=True, blur_plate=True)
+                        c._ensure_roi(blurred_snap)
+                        snap_img = create_roi_snapshot(c, blurred_snap)
+                        h, w = snap_img.shape[:2]
+                        roi_info = {"roi_poly_norm": control_roi_poly_norm(c.conf), "roi_lines_norm": c.roi_lines_norm}
 
-                    # 켠 뒤 카메라마다 처음 보내는 사진은 1시간 정기 전송이 아니라 시작 사진입니다(로그 이름만 다름).
-                    snapshot_send_type = ("roi_refresh" if force_camera_snapshot
-                                          else "startup" if c.ip in startup_roi_snapshot_pending else "hourly")
-                    submit_event_send(_send_roi_snapshot_task, c.cam_id, crane_id, snap_img,
-                                      json.dumps(roi_info), w, h, snapshot_send_type)
+                        # 켠 뒤 카메라마다 처음 보내는 사진은 1시간 정기 전송이 아니라 시작 사진입니다(로그 이름만 다름).
+                        snapshot_send_type = ("roi_refresh" if force_camera_snapshot
+                                              else "startup" if c.ip in startup_roi_snapshot_pending else "hourly")
+                        submit_event_send(_send_roi_snapshot_task, c.cam_id, crane_id, snap_img,
+                                          json.dumps(roi_info), w, h, snapshot_send_type)
 
-                    # 큐에 넣은 즉시 이 카메라 타이머만 갱신
-                    last_roi_snapshot_times[c.ip] = now_time
-                    startup_roi_snapshot_pending.discard(c.ip)
+                        # 큐에 넣은 즉시 이 카메라 타이머만 갱신
+                        last_roi_snapshot_times[c.ip] = now_time
+                        startup_roi_snapshot_pending.discard(c.ip)
 
-                    if force_camera_snapshot: refreshed_cctv_ids.add(cctv_id_text)
+                        if force_camera_snapshot: refreshed_cctv_ids.add(cctv_id_text)
 
-                if connected and fr is not None and loop_count % 100 == 0:
-                    try:
-                        small_fr = cv2.resize(fr, (640, 360))
-                        save_path = os.path.join(RAM_DISK_DIR, f"{c.ip}.jpg")
-                        cv2.imwrite(save_path, small_fr, [cv2.IMWRITE_JPEG_QUALITY, 70])
-                    except Exception: pass
+                    if connected and fr is not None and loop_count % 100 == 0:
+                        try:
+                            small_fr = cv2.resize(fr, (640, 360))
+                            save_path = os.path.join(RAM_DISK_DIR, f"{c.ip}.jpg")
+                            cv2.imwrite(save_path, small_fr, [cv2.IMWRITE_JPEG_QUALITY, 70])
+                        except Exception: pass
 
-                if not connected or fr is None or not c.events:
+                    if not connected or fr is None or not c.events:
+                        if is_gui_mode:
+                            display_fr = c.draw_safe(None, [], None, {}, False)
+                            last_rendered_frames[c.ip] = display_fr
+                            final_imgs.append(display_fr)
+                            gui_updated = True
+                        continue
+
+                    # 켜자마자는 화면 1~2장으로 계산한 값(수천 또는 0)이라, 카메라마다 첫 로그는 한 간격 뒤에 남깁니다.
+                    current_fps_last_print.setdefault(c.ip, now_time)
+                    if now_time - current_fps_last_print[c.ip] >= current_fps_log_interval_sec:
+                        current_fps_last_print[c.ip] = now_time
+                        # 카메라마다 AI FPS(초당 추론·이벤트 판정 횟수)를 CURRENT_FPS_LOG_INTERVAL_SEC(기본 60초)마다 남깁니다.
+                        logger.info(format_ai_fps_log(c))
+
+                    # 녹화 영상은 GUI 화면과 같은 그림입니다(상자·이름, 알람 빨간 테두리, ROI·YT 구역, 상태 글자).
+                    # 관제 요청으로 녹화에는 AI FPS·객체 점수(conf)를 빼고 따로 그립니다(GUI 화면은 그대로).
+                    # GUI를 켜지 않고 돌려도 녹화할 화면(infer_meta 있음)은 같은 방법으로 그립니다.
+                    if is_gui_mode or infer_meta:
+                        inference_shape = None
+                        if SPEEDING_EVENT in c.events:
+                            # 과속 카메라: 고해상도 원본에 그림(번호판·레이더 점 확인용)
+                            display_source = source_fr if source_fr is not None else fr
+                            inference_shape = fr.shape
+                        else:
+                            display_source = fr
+                        if is_gui_mode:
+                            display_fr = c.draw_safe(display_source, t_main, t_topdown, alarms, True, inference_shape=inference_shape)
+                        if infer_meta:
+                            record_fr = c.draw_safe(display_source, t_main, t_topdown, alarms, True,
+                                                    inference_shape=inference_shape, for_record=True)
+                            c.recorder.update(record_frame_from_display(record_fr, (fr.shape[1], fr.shape[0])),
+                                              infer_meta, timestamp=now_time)
+
                     if is_gui_mode:
-                        display_fr = c.draw(None, [], None, {}, False)
                         last_rendered_frames[c.ip] = display_fr
                         final_imgs.append(display_fr)
                         gui_updated = True
-                    continue
 
-                # 켜자마자는 화면 1~2장으로 계산한 값(수천 또는 0)이라, 카메라마다 첫 로그는 한 간격 뒤에 남깁니다.
-                current_fps_last_print.setdefault(c.ip, now_time)
-                if now_time - current_fps_last_print[c.ip] >= current_fps_log_interval_sec:
-                    current_fps_last_print[c.ip] = now_time
-                    # 카메라마다 AI FPS(초당 추론·이벤트 판정 횟수)를 CURRENT_FPS_LOG_INTERVAL_SEC(기본 60초)마다 남깁니다.
-                    logger.info(format_ai_fps_log(c))
-
-                # 녹화 영상은 GUI 화면과 같은 그림입니다(상자·이름, 알람 빨간 테두리, ROI·YT 구역, 상태 글자).
-                # 관제 요청으로 녹화에는 AI FPS·객체 점수(conf)를 빼고 따로 그립니다(GUI 화면은 그대로).
-                # GUI를 켜지 않고 돌려도 녹화할 화면(infer_meta 있음)은 같은 방법으로 그립니다.
-                if is_gui_mode or infer_meta:
-                    inference_shape = None
-                    if SPEEDING_EVENT in c.events:
-                        # 과속 카메라: 고해상도 원본에 그림(번호판·레이더 점 확인용)
-                        display_source = source_fr if source_fr is not None else fr
-                        inference_shape = fr.shape
-                    else:
-                        display_source = fr
-                    if is_gui_mode:
-                        display_fr = c.draw(display_source.copy(), t_main, t_topdown, alarms, True, inference_shape=inference_shape)
-                    if infer_meta:
-                        record_fr = c.draw(display_source.copy(), t_main, t_topdown, alarms, True,
-                                           inference_shape=inference_shape, for_record=True)
-                        c.recorder.update(record_frame_from_display(record_fr, (fr.shape[1], fr.shape[0])),
-                                          infer_meta, timestamp=now_time)
+                if refreshed_cctv_ids:
+                    health_daemon.clear_roi_snapshot_refresh(cctv_ids=refreshed_cctv_ids, reason="roi_snapshot_sent")
 
                 if is_gui_mode:
-                    last_rendered_frames[c.ip] = display_fr
-                    final_imgs.append(display_fr)
-                    gui_updated = True
+                    if any(SPEEDING_EVENT in c.events for c in cams):
+                        # 과속 카메라가 있으면 새 프레임이 있을 때만 갱신하고, 1대면 원본 크기 그대로(모자이크 축소 없이) 표시
+                        if final_imgs and gui_updated:
+                            display_image = final_imgs[0] if len(final_imgs) == 1 else create_mosaic_image(final_imgs)
+                            cv2.imshow("Monitor", display_image)
+                    elif final_imgs: cv2.imshow("Monitor", create_mosaic_image(final_imgs))
+                    if cv2.waitKey(1) == ord('q'): break
 
-            if refreshed_cctv_ids:
-                health_daemon.clear_roi_snapshot_refresh(cctv_ids=refreshed_cctv_ids, reason="roi_snapshot_sent")
-
-            if is_gui_mode:
-                if any(SPEEDING_EVENT in c.events for c in cams):
-                    # 과속 카메라가 있으면 새 프레임이 있을 때만 갱신하고, 1대면 원본 크기 그대로(모자이크 축소 없이) 표시
-                    if final_imgs and gui_updated:
-                        display_image = final_imgs[0] if len(final_imgs) == 1 else create_mosaic_image(final_imgs)
-                        cv2.imshow("Monitor", display_image)
-                elif final_imgs: cv2.imshow("Monitor", create_mosaic_image(final_imgs))
-                if cv2.waitKey(1) == ord('q'): break
-
-            time.sleep(0.001)
+                time.sleep(0.001)
+            except Exception as e:
+                # 24시간 감시라 한 바퀴의 오류로 프로그램을 끄지 않고 다음 바퀴를 계속합니다. 같은 오류는 10초에 한 번만 남깁니다.
+                if time.time() - loop_error_logged >= 10.0:
+                    loop_error_logged = time.time()
+                    logger.error(f"[메인 루프 오류, 계속 실행] {e}\n{traceback.format_exc()}")
+                time.sleep(0.05)
 
     except KeyboardInterrupt:
         logger.info("[종료] 사용자에 의해 시스템이 중단되었습니다.")
     except Exception as e:
         logger.error(f"[치명적 오류] {e}\n{traceback.format_exc()}")
+        sys.exit(1)   # 오류로 끝난 것을 알려 자동 재시작이 다시 켜게 합니다.
     finally:
         health_daemon.stop()
         plc_cps.stop()
