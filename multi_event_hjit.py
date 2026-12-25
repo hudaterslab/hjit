@@ -8265,8 +8265,10 @@ class YTGridZones:
         늘 점선 한 칸(2열): 차 진행 차로 구역(12/13 사용자 "차가 지나다니는 차선은 그리드상 2칸", 226 lanes [[0,2],[3,5]]면 4열이 됐음).
         위에서 비스듬히 봐서 차 상자는 높이만큼 한쪽으로 넓게 잡혀(236 차선 하나 = 2열인데 상자가 4열에 걸침, 12/10 사용자 "실제 차선
         차폭 2칸인데 4칸으로 잡음"), 밀리지 않는 쪽 상자 끝(땅에 닿은 차 옆면)에서 점선 칸 폭 0.3만큼 들어간 점이 든 차선을 고릅니다.
-        밀리는 쪽을 모르면(self.lean 0) 상자와 가장 많이 겹친 차선."""
-        y = (box[1] + box[3]) / 2.0
+        밀리는 쪽을 모르면(self.lean 0) 상자와 가장 많이 겹친 차선.
+        상자 가운데가 화면 밖이면(헤드만 보이는 YT의 가상 샤시) 화면 끝 높이에서 봅니다. 화면 밖으로 늘린 휜 차선 선은 실제와
+        어긋나 옆 차선이 골라집니다(4호기 12/25 17:20: 2번 차선에서 기다리는 YT를 1번으로 봄)."""
+        y = min(max((box[1] + box[3]) / 2.0, 0.0), self.H)
         spans = (None if cells else self.lanes) or self.lane_cells
         xs = [(self.X(a * self.split, y), self.X(b * self.split, y), a, b) for a, b in spans]
         if self.lean:
@@ -8599,6 +8601,13 @@ def _selfcheck_hds_work_lane():
             for w in (60, 90, 135, 180):
                 b = [x, 200, x + w, 500]
                 assert g._ground_lane(b) == g._ground_lane(b, cells=True), (lean, b)
+    # 화면 밖 가상 샤시: 화면 끝 높이의 차선(4호기 12/25 17:20 실제 값, 2번 차선 = 6~7열. 예전에는 1번 = 2~3열)
+    g = YTGridZones({"bounds": [{"x": x, "slope": s, "curve": c} for x, s, c in (
+        (323.2, 0.0258, 1.661e-4), (344.8, 0.0261, 1.532e-4), (399.7, 0.024, 1.25e-4), (421.5, 0.023, 1.157e-4),
+        (475.6, 0.0207, 8.85e-5), (497.4, 0.0209, 7.57e-5), (550.5, 0.0202, 4.43e-5))], "gaps": [0, 2, 4]}, _V(), dict(YT_DEFAULT_CONFIG), "selfcheck")
+    g._scale((1280, 720))
+    g.lean = 1
+    assert g._ground_lane([439, 740, 491, 993], cells=True) == g._ground_lane([441, 661, 490, 710], cells=True) == (6, 7)
 
     # 운전자 하차 칸(grid_driver_lane_cols): 켜면 다섯 가지 모두 열 = 작업 칸 열·행 그대로·다른 차선 헤드 칸 없음, 끄면 예전 칸
     class _V2(_V):
