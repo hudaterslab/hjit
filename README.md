@@ -8,7 +8,7 @@ HJIT 항만 AI CCTV 단말기 프로그램입니다. 단말기(DeepX NPU 미니P
 |---|---|---|---|---|
 | 위험구역 사람 진입 | `yt_zone_person` | 10 QC_APRON_HDS | topdown | `01_hds_person_zone.wav` |
 | YT 헤드압착 | `yt_head_crush` | 11 YT_HEAD_CRUSH | topdown | `02_yt_head_crush.wav` |
-| Backreach | `backreach` | 12 BACKREACH_OBSTACLE | side, speeding(차량) | `05_qc_backreach.wav` |
+| Backreach | `backreach` | 12 BACKREACH_OBSTACLE | backreach | `05_qc_backreach.wav` |
 | 과속 | `speeding` | 13 SPEED_VIOLATION | speeding + 레이더 | `06_speeding.wav` |
 
 ## 파일

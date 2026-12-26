@@ -206,7 +206,10 @@ TOPDOWN_CLASS_NAMES = ("YT_HEADER", "CONTAINER_40FT", "CONTAINER_20FT", "YT_CHAS
                        "GRAB_SPREADER_20FT", "GRAB_SPREADER_40FT", "FLOOR_CONE_GROUP", "GRAB_SPREADER_TWIN", "EXTRA", "HATCH")
 TOPDOWN_HATCH_ID = TOPDOWN_CLASS_NAMES.index("HATCH")
 
-# backreach 클래스 번호 → topdown 클래스 번호. 감시 대상만 추적·판정·블러·화면에 전달합니다(스프레더는 알람 대상이 아니라 버림).
+# backreach 클래스 번호 → topdown 클래스 번호. 감시 대상만 추적·판정·블러·화면에 전달합니다(스프레더는 알람 대상이 아니라
+# 여기서 버리고, 해치 감시를 켜고 끄는 데만 씁니다(backreach_spreader).
+BACKREACH_SPREADER_ID = BACKREACH_CLASS_NAMES.index("spreader")
+BACKREACH_SPREADER_SCORE = 0.85   # 진짜는 대부분 0.9 이상이고, 그림자 진 컨테이너 더미를 0.6~0.8로 잘못 본 적이 있습니다(12-26).
 BACKREACH_TO_TOPDOWN = {BACKREACH_CLASS_NAMES.index(name): TOPDOWN_CLASS_NAMES.index(top) for name, top in (
     ("person", "PERSON"), ("YT_HEADER", "YT_HEADER"), ("chassis", "YT_CHASSIS_EMPTY"),
     ("normalvehicle", "VEHICLE"), ("trunklinetruck", "VEHICLE"), ("reachstacker", "VEHICLE"))}
@@ -217,6 +220,20 @@ def backreach_rows(rows):
     out = [[*row[:5], BACKREACH_TO_TOPDOWN[int(row[5])]]
            for row in (rows if rows is not None else []) if int(row[5]) in BACKREACH_TO_TOPDOWN]
     return np.array(out, dtype=float) if out else np.empty((0, 6))
+
+
+def backreach_spreader(rows, width, height):
+    """2·3번 화면에서 이 크레인 스프레더의 (밑면 높이 비율, 점수). 없으면 None.
+    녹화 2,336개로 잰 값(12-26): 이 크레인 것은 폭이 화면의 16.5% 이상이고 중심이 가운데(20~70%)입니다. 옆 크레인 스프레더(폭 3~5%)와
+    야드 크레인 노란 구조물(폭 16% 이하, 가로로 납작함)은 여기서 빠집니다."""
+    best = None
+    for x1, y1, x2, y2, score, cls in (rows if rows is not None else []):
+        if int(cls) != BACKREACH_SPREADER_ID or score < BACKREACH_SPREADER_SCORE or not np.isfinite((x1, y1, x2, y2)).all():
+            continue
+        if (x2 - x1 >= 0.165 * width and 0.2 <= (x1 + x2) / 2 / width <= 0.7 and y2 - y1 >= 0.5 * (x2 - x1)
+                and (best is None or score > best[1])):
+            best = (float(y2) / height, float(score))
+    return best
 
 
 def topdown_label(class_id, model=TOPDOWN_MODEL):
@@ -319,6 +336,8 @@ def class_confidences(model_key):
 def apply_class_confidences(model, model_key):
     """모델에 클래스별 기준(YoLoDeepX.class_conf)을 붙이고, 클래스별 기준을 로그 한 줄로 남깁니다."""
     model.class_conf = class_confidences(model_key)
+    if model_key == BACKREACH_MODEL and model.class_conf:
+        model.class_conf.setdefault(BACKREACH_SPREADER_ID, BACKREACH_SPREADER_SCORE)   # 해치 감시에 꼭 필요해, 설정 파일에 없어도 찾습니다.
     if model_key == TOPDOWN_MODEL:
         check_topdown_class_count(model.raw_yolo_num_classes(), model.class_conf)
     if not model.class_conf:
@@ -423,7 +442,7 @@ def load_system_config():
             },
             # Backreach와 Apron Backreach는 카메라·이벤트별로 사람과 차량(YT 헤드·샤시 포함)의 쿨다운을 따로 셉니다.
             # 스프레더·컨테이너·탱크는 알람하지 않습니다(BackreachDetector.ALARM_CLASSES).
-            # 같은 호기 1번 TOPDOWN의 해치 운반 상태가 2·3번 감시도 켜고 끕니다.
+            # 2·3번 감시는 1번 TOPDOWN의 해치 운반 상태와 2·3번에 보이는 스프레더로 켜고 끕니다(HatchBackreachGate).
             # idle_infer_fps: 감시 OFF인 동안(이벤트를 낼 수 없음) backreach 모델 추론 횟수(초당, 0 = 줄이지 않음).
             "backreach": {"enabled": True, "cooldown_sec": 600, "api_event_type": 12, "blur_face": True, "blur_plate": True,
                           "idle_infer_fps": 3.0},
@@ -468,7 +487,7 @@ def load_system_config():
             "PLATE": {"plate": 0.1},
             # 15클래스(14번 HATCH) 모델로 바꿀 때만 여기에 "HATCH" 점수 기준을 추가합니다.
             "TOPDOWN": {name: 0.25 for name in TOPDOWN_CLASS_NAMES if name not in TOPDOWN_NEGATIVE and name != "HATCH"},
-            "BACKREACH": {name: 0.5 for name in BACKREACH_CLASS_NAMES if name != "spreader"},
+            "BACKREACH": {name: BACKREACH_SPREADER_SCORE if name == "spreader" else 0.5 for name in BACKREACH_CLASS_NAMES},
         },
         "model_output_formats": {
             "MAIN_V2": "yolo",
@@ -4631,34 +4650,71 @@ def format_ai_fps_log(cam):
 
 
 class HatchBackreachGate:
-    """1번 TOPDOWN 한 곳에서 결정한 감시 구간을 같은 호기 2·3번 워커와 공유합니다."""
+    """같은 호기 카메라가 함께 쓰는 해치 작업 감시 상태입니다. 1번 TOPDOWN과 2·3번 스프레더로 정합니다(12-26).
+    - 배 → Backreach: 1번에서 해치가 들리면 켜고, 2·3번에서 스프레더가 내려갔다가 충분히 높이 올라가면(내려놓음) 끕니다.
+    - Backreach → 배: 감시가 꺼져 있는데 2·3번에 스프레더가 보이면 해치를 가지러 온 것이라 켜고, 1번에서 해치가 초록 구역에 닿으면 끕니다.
+    스프레더가 2·3번에 보이는 때는 해치를 내려놓거나 가지러 올 때뿐입니다. 내려놓고 끈 뒤에는 스프레더가 2·3번에서 한 번
+    사라져야 다시 켭니다(1번에서 다음 해치가 들리면 바로 켬). 2·3번 영상이 없으면 1번만으로 켜고 끕니다."""
+    SEEN_SEC = 1.0    # 2·3번에 스프레더가 이만큼 이어서 보이면 온 것으로 봅니다.
+    GONE_SEC = 3.0    # 2·3번 모두에서 이만큼 안 보이면 떠난 것으로 봅니다.
+    RISE = 0.10       # 가장 낮았던 때보다 화면 높이의 이만큼 올라가면 내려놓고 올라간 것입니다(자리를 맞추느라 살짝 드는 것은 5% 이내).
+    RISE_SEC = 0.5
+    CARRY_SEC = 15.0  # 가지러 온 스프레더가 떠난 뒤 1번에서 해치가 확인되지 않을 때 끄기까지의 시간
+
     def __init__(self):
         self._lock = threading.Lock()
         self._source = None
         self._last_infer = None
+        self._src = (False, False, False, ApronHatchTransfer.IDLE, "시작 전", 0)   # 1번: 감시, Apron, Backreach, 상태, 이유, 운반 번호
+        self._cams = {}       # 카메라 번호 → 스프레더 움직임(_new_track)
+        self._mode = None     # 2·3번으로 켠 이유: "land"(내려놓으러 옴), "fetch"(가지러 옴)
+        self._visit = False   # 스프레더가 2·3번에 와 있음
         self._on = False
         self._zones = (False, False)   # (Apron, Backreach) 구역별 감시
         self._generation = 0
         self._measure = ""
 
-    def _set(self, on, state, reason):
-        # 해제와 로그를 같은 잠금 안에서 한 번만 처리합니다. 1번 수신이 멎으면 2·3번이 먼저 해제할 수 있습니다.
-        if self._on == on:
-            return
-        self._on = on
-        self._zones = (on, on)
-        if on:
-            self._generation += 1
-        logger.info(f"[APRON_BACKREACH] CAM:1 {'ON' if on else 'OFF'} state={state} "
-                    f"reason={reason} {self._measure} generation={self._generation}")
+    @staticmethod
+    def _new_track():
+        return {"since": None, "last": None, "bottom": None, "low": None, "rise": None}
+
+    def _apply(self, reason, cam="1"):
+        """1번 상태와 2·3번 상태를 합쳐 감시를 켜고 끕니다. 바뀔 때만 로그를 남깁니다."""
+        on, apron, backreach, state = self._src[:4]
+        backreach = backreach or self._mode is not None
+        on, zones, state = on or backreach, (apron, backreach), self._mode or state
+        if on != self._on:
+            self._on = on
+            self._generation += int(on)
+            self._zones = (on, on)
+            logger.info(f"[APRON_BACKREACH] CAM:{cam} {'ON' if on else 'OFF'} state={state} "
+                        f"reason={reason} {self._measure} generation={self._generation}")
+        if on and zones != self._zones:
+            logger.info(f"[APRON_BACKREACH] 구역 Apron={'ON' if apron else 'OFF'} Backreach={'ON' if backreach else 'OFF'} "
+                        f"state={state} reason={reason} {self._measure}")
+        self._zones = zones
+
+    def _set_source(self, on, apron, backreach, state, reason, generation):
+        old, self._src = self._src, (on, apron, backreach, state, reason, generation)
+        if on and state == ApronHatchTransfer.TO_LAND and (not old[0] or old[5] != generation or old[3] != state):
+            # 배에서 새 해치가 들림: 스프레더는 배에 있으므로 2·3번 기록을 새로 시작합니다.
+            self._mode, self._visit, self._cams = None, False, {}
+        elif on and state == ApronHatchTransfer.TO_SHIP:
+            if not backreach:
+                self._mode = None      # Backreach에서 온 해치가 초록 구역에 닿음
+            elif self._mode == "land":
+                self._mode = "fetch"   # 내려놓는 것을 못 보고 다음 해치를 들어 올림
+        self._apply(reason)
 
     def bind(self, source):
         with self._lock:
-            self._set(False, ApronHatchTransfer.IDLE, "1번 감시 설정 변경")
             self._source = source
             self._last_infer = None
+            self._mode, self._visit, self._cams = None, False, {}
+            self._set_source(False, False, False, ApronHatchTransfer.IDLE, "1번 감시 설정 변경", 0)
 
     def publish(self, source):
+        """1번 워커가 새로 판정한 상태를 넘깁니다."""
         with self._lock:
             if source is not self._source:
                 return
@@ -4666,25 +4722,83 @@ class HatchBackreachGate:
                 return  # 타임아웃 뒤 캐시로 다시 켜지지 않음
             self._last_infer = source.last_infer
             self._measure = source.measurement()
-            self._set(source.on, source.state, source.reason)
-            zones = (source.apron_on, source.backreach_on)
-            if self._on and zones != self._zones:
-                self._zones = zones
-                logger.info(f"[APRON_BACKREACH] 구역 Apron={'ON' if zones[0] else 'OFF'} Backreach={'ON' if zones[1] else 'OFF'} "
-                            f"state={source.state} {self._measure}")
+            self._set_source(source.on, source.apron_on, source.backreach_on, source.state, source.reason, source.generation)
+
+    def _landed(self, cam, reason):
+        """내려놓음 확인: 2·3번 감시를 끄고, 1번에도 알려 Apron까지 함께 끄게 합니다."""
+        self._mode = None
+        on, apron, _, state, why, generation = self._src
+        if on and state == ApronHatchTransfer.TO_LAND:
+            self._source.landed_generation = generation
+            self._src = (on, apron, False, state, why, generation)
+        self._apply(reason, cam)
+
+    def observe(self, cam, spreader, now=None):
+        """2·3번 워커가 새로 추론한 프레임마다 부릅니다. spreader: backreach_spreader()의 결과(안 보이면 None)."""
+        with self._lock:
+            now = time.monotonic() if now is None else now
+            self._tick(now)
+            if spreader is None:
+                return
+            bottom, score = spreader
+            t = self._cams.setdefault(str(cam), self._new_track())
+            if t["last"] is None or now - t["last"] > self.SEEN_SEC:
+                t["since"] = t["rise"] = None
+            t["since"] = now if t["since"] is None else t["since"]
+            t["last"] = now
+            if t["low"] is None or bottom > t["low"]:
+                t["low"] = bottom
+            t["bottom"] = bottom
+            if not self._visit:
+                if now - t["since"] < self.SEEN_SEC:
+                    return
+                on, _, backreach, state = self._src[:4]
+                if on and state == ApronHatchTransfer.TO_LAND:
+                    self._visit, self._mode = True, "land"
+                elif not on or backreach:   # 앞 해치가 아직 초록 구역을 지나는 중이면 끝난 뒤 다시 봅니다.
+                    self._visit, self._mode = True, "fetch"
+                    self._apply(f"스프레더가 해치를 가지러 옴(점수 {score:.2f})", cam)
+                return
+            if self._mode != "land":
+                return
+            t["rise"] = (now if t["rise"] is None else t["rise"]) if t["low"] - bottom >= self.RISE else None
+            if t["rise"] is not None and now - t["rise"] >= self.RISE_SEC:
+                self._landed(cam, f"내려놓고 스프레더 상승(높이 {t['low']:.2f} → {bottom:.2f})")
+
+    def _tick(self, now):
+        """시간이 지나 바뀌는 것: 1번 수신 중단, 2·3번에서 스프레더가 떠남."""
+        if self._src[0]:
+            if not TOPDOWN_HAS_HATCH:
+                self._set_source(False, False, False, ApronHatchTransfer.IDLE, "HATCH 모델 없음", self._src[5])
+            elif self._last_infer is None or now - self._last_infer > ApronHatchTransfer.INPUT_TIMEOUT_SEC:
+                self._set_source(False, False, False, ApronHatchTransfer.IDLE, "TOPDOWN 수신 중단", self._src[5])
+        seen = [(t["last"], cam) for cam, t in self._cams.items() if t["last"] is not None]
+        gone, cam = (now - max(seen)[0], max(seen)[1]) if seen else (float("inf"), "2")
+        if gone < self.GONE_SEC:
+            return
+        if self._visit:
+            self._visit = False
+            if self._mode == "land":
+                if any(t["low"] - t["bottom"] >= self.RISE for t in self._cams.values()):
+                    self._landed(cam, "내려놓고 올라간 뒤 스프레더가 안 보임")
+                else:
+                    self._mode = None      # 올라가는 것을 못 봤으면(가려짐·미검출) 1번 판정을 따릅니다.
+                    self._apply("스프레더가 안 보여 1번 판정을 따름", cam)
+        if self._mode == "fetch":
+            if gone >= self.CARRY_SEC and not self._src[0]:
+                self._mode = None
+                self._apply(f"해치를 가지러 온 스프레더가 떠남 {self.CARRY_SEC:.0f}초", cam)
+            return
+        self._cams = {}
 
     def read_state(self, now=None):
         with self._lock:
-            now = time.monotonic() if now is None else now
-            if not TOPDOWN_HAS_HATCH:
-                self._set(False, ApronHatchTransfer.IDLE, "HATCH 모델 없음")
-            elif self._last_infer is None or now - self._last_infer > ApronHatchTransfer.INPUT_TIMEOUT_SEC:
-                self._set(False, ApronHatchTransfer.IDLE, "TOPDOWN 수신 중단")
+            self._tick(time.monotonic() if now is None else now)
             return int(self._on and self._zones[1]), self._generation
 
 
 class BackreachDetector(BaseEventDetector):
-    """Backreach 감시. 감시 ON(1번 해치 운반 중)이면 사람·차량·YT(ALARM_CLASSES) 중
+    """Backreach 감시. 감시 ON(해치 작업 중, HatchBackreachGate)이면 사람·차량·YT(ALARM_CLASSES) 중
     bbox가 다각형 ROI와 조금이라도 겹치거나 경계에 닿는 객체를 이벤트로 냅니다.
     중심점·하단점 기준이 아니고, 오목한 ROI도 그대로 판정합니다. 빈 ROI에서는 이벤트가 없습니다.
     검출은 backreach 모델(YT 이벤트를 같이 켠 카메라는 topdown)이고 클래스 번호는 topdown 것으로 맞춰
@@ -4783,6 +4897,7 @@ class ApronHatchTransfer:
     def __init__(self):
         self.state = self.IDLE
         self.generation = 0
+        self.landed_generation = None   # 2·3번에서 내려놓고 올라간 것을 확인한 운반 번호(HatchBackreachGate가 적음)
         self.last_infer = None
         self.lengths = (None, None, None, None)
         self.reset()
@@ -5187,6 +5302,9 @@ class ApronHatchTransfer:
         self.check_left = not self.on and left
         self._measure(sp, None)
 
+        if self.state == self.TO_LAND and self.landed_generation == self.generation:
+            self._set(self.PLACED, "2·3번 스프레더가 내려놓고 올라감")
+            return
         # 빈 스프레더만으로는 켜지 않습니다. 해치가 실제로 들리거나 옮겨질 때만 켭니다.
         if self.tid is None:
             box = self._motion(now, boxes, sp, contour, width, left)
@@ -16135,6 +16253,7 @@ def main():
                 else:
                     cam.last_topdown_res = detection_array(model.infer(fr))
                     if key == BACKREACH_MODEL:
+                        cam.backreach_gate.observe(cam.cam_id, backreach_spreader(cam.last_topdown_res, w, h))
                         cam.last_topdown_res = backreach_rows(cam.last_topdown_res)
             d_topdown = cam.last_topdown_res
         return d_main_res, d_topdown
