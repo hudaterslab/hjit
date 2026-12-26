@@ -191,7 +191,7 @@ YT_ZONE_PERSON_EVENT = "yt_zone_person"
 YT_EVENTS = (YT_HEAD_CRUSH_EVENT, YT_ZONE_PERSON_EVENT)
 # 사람 자리(엔진 결과 last_topdown_res·추적기 trk_topdown)를 쓰는 이벤트입니다.
 PERSON_TOPDOWN_EVENTS = (BACKREACH_EVENT, APRON_BACKREACH_EVENT, *YT_EVENTS)
-# topdown.dxnn 모델 키(system_config.json models 등의 키)입니다. 이 모델을 쓰는 이벤트(YT)는 모두
+# topdown_hjit.dxnn(인천 topdown) 모델 키(system_config.json models 등의 키)입니다. 이 모델을 쓰는 이벤트(YT)는 모두
 # 엔진 하나와 추적기 하나(Camera.trk_topdown)를 같이 씁니다. 사람·차량도 9클래스 topdown이 찾습니다.
 TOPDOWN_MODEL = "TOPDOWN"
 # backreach.dxnn 모델 키. 옆에서 비스듬히 보는 2·3번 카메라의 Backreach가 이 모델 하나만 씁니다(12/26 사용자: side 대신 backreach).
@@ -199,7 +199,7 @@ TOPDOWN_MODEL = "TOPDOWN"
 # YT 이벤트를 같이 켠 카메라는 위에서 보는 화면이라 Backreach도 topdown을 씁니다(person_pass_model).
 BACKREACH_MODEL = "BACKREACH"
 BACKREACH_CLASS_NAMES = ("person", "YT_HEADER", "chassis", "normalvehicle", "trunklinetruck", "reachstacker", "spreader")
-# topdown.dxnn 클래스(1280x736). 0~8은 9클래스 모델과 같고, 13클래스 모델(12/10 train_v1)은 9~12를 더 냅니다.
+# topdown_hjit.dxnn 클래스(1280x736). 0~8은 9클래스 모델과 같고, 13클래스 모델(12/10 train_v1)은 9~12를 더 냅니다.
 # 13번 EXTRA는 사용하지 않습니다. 해치 감시는 15클래스 모델의 14번 HATCH만 사용합니다.
 TOPDOWN_CLASS_NAMES = ("YT_HEADER", "CONTAINER_40FT", "CONTAINER_20FT", "YT_CHASSIS_EMPTY", "YT_CHASSIS_HALF",
                        "TANK_20FT", "SPREADER", "PERSON", "VEHICLE",
@@ -272,7 +272,7 @@ def check_topdown_class_count(count, class_conf):
     if not TOPDOWN_HAS_HATCH:
         logger.info(f"[APRON_BACKREACH] 감시 OFF (TOPDOWN {count}클래스, 15클래스 모델과 model_confidences.TOPDOWN.HATCH 필요)")
     if count not in (9, 13, 14, 15):
-        logger.warning(f"[MODEL] topdown.dxnn 클래스 수({count})를 확인하세요. 9·13·14·15클래스 topdown을 지원합니다.")
+        logger.warning(f"[MODEL] topdown 클래스 수({count})를 확인하세요. 9·13·14·15클래스 topdown을 지원합니다.")
         return
     logger.info(f"[MODEL] topdown 클래스 {count}개: {', '.join(TOPDOWN_CLASS_NAMES[:count])}")
     if count >= 13:   # 컨테이너를 든 스프레더(9·10·12)는 동일
@@ -504,7 +504,7 @@ def load_system_config():
             "MAIN_V2": "speeding.dxnn",
             "FACE": "face.dxnn",
             "PLATE": "plate.dxnn",
-            "TOPDOWN": "topdown.dxnn",
+            "TOPDOWN": "topdown_hjit.dxnn",
             "BACKREACH": "backreach.dxnn",
         },
         # 모델별·클래스별 점수 기준. 모델마다 {"클래스": 기준}이고, 적지 않은 클래스는 버립니다(모델이 찾아도 쓰지 않음).

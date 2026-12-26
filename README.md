@@ -63,7 +63,7 @@ bash install_hjit.sh
 - `cameras.json`이 없으면 자동 실행 서비스가 시작하지 않습니다. 먼저 화면으로 한 번 실행해 설정 마법사(이벤트 고르기, ROI 그리기)를 마칩니다.
 - 재설치 시 이미 설치된 Python 패키지와 버전이 일치하는 NPU 펌웨어는 건너뜁니다. NumPy는 1.26.4로 맞춥니다.
 - `bash download.sh`는 중단된 모델 다운로드를 이어 받습니다. SHA-256을 확인한 뒤 기존 모델을 날짜별로 백업하고 교체합니다. 끝날 때 설정에 지정된 모델이 없으면 경고합니다.
-- 평택과 인천의 TOPDOWN 기본 파일명은 모두 `topdown.dxnn`입니다. 시작 로그의 `[MODEL] topdown 클래스`에서 9개와 13개를 구분합니다. 13클래스로 교체할 때 기존 `model_confidences.TOPDOWN`에 `GRAB_SPREADER_20FT`, `GRAB_SPREADER_40FT`, `GRAB_SPREADER_TWIN`이 없으면 `SPREADER`와 같은 점수로 추가합니다. `FLOOR_CONE_GROUP`은 제외합니다.
+- 인천의 TOPDOWN 모델은 `topdown_hjit.dxnn`(15클래스)입니다. `topdown.dxnn`은 평택 모델이라 인천에서 쓰지 않습니다. 예전에 만든 `system_config.json`에는 `models.TOPDOWN`이 `topdown.dxnn`으로 남아 있으니 `topdown_hjit.dxnn`으로 바꿉니다. 클래스 수는 시작 로그의 `[MODEL] topdown 클래스`에 나옵니다. 13클래스로 교체할 때 기존 `model_confidences.TOPDOWN`에 `GRAB_SPREADER_20FT`, `GRAB_SPREADER_40FT`, `GRAB_SPREADER_TWIN`이 없으면 `SPREADER`와 같은 점수로 추가합니다. `FLOOR_CONE_GROUP`은 제외합니다.
 
 ## 인터넷이 없는 1~5호기에 넣기
 
