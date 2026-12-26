@@ -5038,6 +5038,7 @@ class ApronHatchTransfer:
         _, low_sh, low_hh, *_ = min(self.lift, key=lambda x: x[1])
         lifted = (sp[2] < width * 0.997 and self._hatch_sized(sp, box, self.LIFT_WIDTH_40FT_M)
                   and sh >= self.LIFT_RATIO * low_sh and abs((hh / sh) / (low_hh / low_sh) - 1) <= self.LIFT_SHAPE_TOL
+                  and hh >= 1.06 * low_hh  # 해치도 같이 커져야 들린 것(제자리 해치 위 빈 스프레더 제외)
                   and (self._lift_sure(now) or (sp[0] - box[0] >= self.LIFT_EDGE * sh and self._lift_follows(width))))
         if not lifted:
             self.lift_since = None
