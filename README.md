@@ -11,6 +11,29 @@ HJIT 항만 AI CCTV 단말기 프로그램입니다. 단말기(DeepX NPU 미니P
 | Backreach | `backreach` | 12 BACKREACH_OBSTACLE | backreach | `05_qc_backreach.wav` |
 | 과속 | `speeding` | 13 SPEED_VIOLATION | speeding + 레이더 | `06_speeding.wav` |
 
+### 점수 기준(conf) 바꾸기
+
+`system_config.json`의 두 곳에서 정합니다. 바꾼 뒤 프로그램을 다시 켜야 적용됩니다.
+
+| 자리 | 하는 일 |
+|---|---|
+| `model_confidences.<모델>` | 모델이 찾은 상자 중 이 값 이상만 씁니다. 그 모델을 쓰는 모든 이벤트에 적용됩니다. |
+| `event_config.<이벤트>.class_conf` | 위 기준을 지난 상자를 그 이벤트만 한 번 더 거릅니다. |
+
+```json
+"event_config": {
+    "yt_zone_person":  { "class_conf": { "PERSON": 0.4 } },
+    "apron_backreach": { "class_conf": { "PERSON": 0.5, "VEHICLE": 0.6 } },
+    "backreach":       { "class_conf": { "person": 0.6 } }
+}
+```
+
+- 적지 않은 클래스는 모델 기준 그대로입니다.
+- 모델 기준보다 낮은 값은 효과가 없고, 시작 로그에 경고가 남습니다. 모델 기준을 먼저 낮춥니다.
+- 클래스 이름은 그 이벤트가 쓰는 모델의 이름입니다: `speeding`은 `MAIN_V2`, 2·3번 카메라 `backreach`는 `BACKREACH`, 1번 카메라 이벤트들은 `TOPDOWN`.
+- `yt_zone_person`에는 `PERSON`만 적습니다. YT·스프레더·컨테이너 값은 `yt_head_crush`에 적으면 두 YT 이벤트에 같이 적용됩니다.
+- 시작 로그의 `[EVENT] CAM:… 점수 기준` 줄에서 적용된 값을 확인합니다.
+
 ## 파일
 
 | 파일 | 하는 일 |

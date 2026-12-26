@@ -302,9 +302,38 @@ def model_class_ids(model_key):
 
 
 def class_confidences(model_key):
-    """model_confidences.<모델>의 클래스별 값을 {클래스 번호: 기준}으로 바꿉니다. 적지 않은 클래스는 버립니다(infer).
+    """model_confidences.<모델>의 클래스별 값을 {클래스 번호: 기준}으로 바꿉니다. 적지 않은 클래스는 버립니다(infer)."""
+    table = class_conf_table(model_key, SYS_CFG["model_confidences"].get(model_key), model_key)
+    if model_key == BACKREACH_MODEL and table:
+        table.setdefault(BACKREACH_SPREADER_ID, BACKREACH_SPREADER_SCORE)   # 해치 감시에 꼭 필요해, 설정 파일에 없어도 찾습니다.
+    return table
+
+
+def event_class_conf(event_name, model_key, entry):
+    """event_config.<이벤트>.class_conf를 {클래스 번호: 기준}으로 바꿉니다. 모델 기준(model_confidences)을 지난 상자를 그 이벤트만 한 번 더
+    거르는 값이라, 적지 않은 클래스는 모델 기준 그대로이고 모델 기준보다 낮은 값은 효과가 없습니다(경고만 남김)."""
+    table = class_conf_table(model_key, entry, f"{event_name}.class_conf")
+    names, base = model_class_names(model_key), class_confidences(model_key)
+    for class_id, value in table.items():
+        if value < base.get(class_id, float("inf")):
+            logger.warning(f"[EVENT] {event_name}.class_conf {names.get(class_id, class_id)}={value:g}: {model_key} 모델 기준"
+                           f"({base.get(class_id, '없음')})보다 낮아 효과가 없습니다. 모델 기준을 먼저 낮추세요")
+    if event_name == YT_ZONE_PERSON_EVENT and any(names.get(class_id) != "PERSON" for class_id in table):
+        logger.warning(f"[EVENT] {event_name}.class_conf는 PERSON만 씁니다. YT·스프레더·컨테이너는 {YT_HEAD_CRUSH_EVENT}에 적으세요")
+    return table
+
+
+def keep_class_conf(rows, table):
+    """클래스별 기준(event_class_conf) 이상인 행만 남깁니다. 표에 없는 클래스는 그대로 둡니다. 검출과 트랙 모두 마지막 두 열이 점수, 클래스입니다."""
+    if rows is None or not len(rows) or not table:
+        return rows
+    rows = np.asarray(rows)
+    return rows[[float(row[-2]) >= table.get(int(row[-1]), 0.0) for row in rows]]
+
+
+def class_conf_table(model_key, entry, where):
+    """{"클래스 이름·번호": 기준}을 {클래스 번호: 기준}으로 바꿉니다. where는 로그에 적을 설정 자리입니다.
     모르는 클래스 이름이나 숫자가 아닌 값은 경고하고 뺍니다."""
-    entry = SYS_CFG["model_confidences"].get(model_key)
     if not isinstance(entry, dict):
         return {}
     ids = model_class_ids(model_key)
@@ -319,7 +348,7 @@ def class_confidences(model_key):
         elif name.lower() in ids:
             class_id = ids[name.lower()]
         else:
-            logger.warning(f"[MODEL] {model_key} 점수 기준: 모르는 클래스 '{key}'를 뺍니다"
+            logger.warning(f"[MODEL] {where} 점수 기준: 모르는 클래스 '{key}'를 뺍니다"
                            f"(이름: {', '.join(ids) or '없음, 번호로 적기'})")
             continue
         try:
@@ -329,15 +358,13 @@ def class_confidences(model_key):
                 continue
             table[class_id] = threshold
         except (TypeError, ValueError):
-            logger.warning(f"[MODEL] {model_key} 점수 기준: '{key}' 값 {value!r}을 숫자로 읽지 못해 뺍니다")
+            logger.warning(f"[MODEL] {where} 점수 기준: '{key}' 값 {value!r}을 숫자로 읽지 못해 뺍니다")
     return table
 
 
 def apply_class_confidences(model, model_key):
     """모델에 클래스별 기준(YoLoDeepX.class_conf)을 붙이고, 클래스별 기준을 로그 한 줄로 남깁니다."""
     model.class_conf = class_confidences(model_key)
-    if model_key == BACKREACH_MODEL and model.class_conf:
-        model.class_conf.setdefault(BACKREACH_SPREADER_ID, BACKREACH_SPREADER_SCORE)   # 해치 감시에 꼭 필요해, 설정 파일에 없어도 찾습니다.
     if model_key == TOPDOWN_MODEL:
         check_topdown_class_count(model.raw_yolo_num_classes(), model.class_conf)
     if not model.class_conf:
@@ -438,28 +465,35 @@ def load_system_config():
                 # 새 번호로 다시 잡아 몇 초 뒤 이벤트가 또 나는 경우입니다. 같은 차가 한 바퀴 돌아 다시 오는 것은 몇 분 뒤라 보냅니다.
                 "same_plate_guard_sec": 60.0,
                 # 레이더가 보는 범위. ROI 다각형이 없는 카메라(보정값 없음)는 이 범위(와 polygon)로 차로를 정합니다.
-                "zone": {"min_range_m": 0.0, "max_range_m": 200.0, "max_abs_lateral_m": 50.0}
+                "zone": {"min_range_m": 0.0, "max_range_m": 200.0, "max_abs_lateral_m": 50.0},
+                "class_conf": {}
             },
+            # class_conf(이벤트마다): 그 이벤트가 쓰는 모델의 클래스별 점수 기준 {"클래스": 기준}. 모델 기준(model_confidences)을 지난
+            # 상자를 그 이벤트만 한 번 더 거릅니다. 적지 않은 클래스는 모델 기준 그대로이고, 모델 기준보다 낮은 값은 효과가 없습니다.
+            # 클래스 이름은 모델 것입니다: 과속 MAIN_V2, 2·3번 backreach BACKREACH, 1번 이벤트들 TOPDOWN.
             # Backreach와 Apron Backreach는 카메라·이벤트별로 사람과 차량(YT 헤드·샤시 포함)의 쿨다운을 따로 셉니다.
             # 스프레더·컨테이너·탱크는 알람하지 않습니다(BackreachDetector.ALARM_CLASSES).
             # 2·3번 감시는 1번 TOPDOWN의 해치 운반 상태와 2·3번에 보이는 스프레더로 켜고 끕니다(HatchBackreachGate).
             # idle_infer_fps: 감시 OFF인 동안(이벤트를 낼 수 없음) backreach 모델 추론 횟수(초당, 0 = 줄이지 않음).
             "backreach": {"enabled": True, "cooldown_sec": 600, "api_event_type": 12, "blur_face": True, "blur_plate": True,
-                          "idle_infer_fps": 3.0},
+                          "idle_infer_fps": 3.0, "class_conf": {}},
             # 1번 TOPDOWN에서 해치 운반 중 초록 Apron ROI를 감시합니다. 2·3번 Backreach와 감시 구간을 공유합니다.
+            # 안전콘 같은 낮은 점수의 사람으로 오알람이 나지 않게 사람은 0.5부터 봅니다(2026-12-25).
             APRON_BACKREACH_EVENT: {"enabled": True, "cooldown_sec": 600, "api_event_type": 12,
-                                    "blur_face": True, "blur_plate": True},
+                                    "blur_face": True, "blur_plate": True, "class_conf": {"PERSON": 0.5}},
             # YT 헤드압착(관제 11)과 양하 중 위험구역 사람 진입(관제 10 QC_APRON_HDS). Backreach와 같은 topdown을 씁니다.
             # 판단 기준값(정지 5초, 이탈 5초 등)은 YT_DEFAULT_CONFIG이고, 바꿀 값만 yt_head_crush에 적습니다(두 이벤트가 같이 씀).
             # 사람 진입만 쓰는 값(person_hold_sec, 끊김 허용 프레임 person_miss_frames, 위험구역 가로 비율
             # danger_zone_width_ratio)은 yt_zone_person에 적습니다.
             # 헤드압착은 목숨과 연결되어 쿨다운이 5초이고(12/10 사용자 결정 50 → 5), 위험이 이어지면 같은 컨테이너에도 다시 알람합니다
             # (YTHeadCrushDetector.alarm_once_per_object).
+            # class_conf의 YT·스프레더·컨테이너 값은 두 YT 이벤트가 같이 보는 양하 감시 상태에 쓰입니다(사람 진입에는 사람 값만 적음).
             YT_HEAD_CRUSH_EVENT: {"enabled": True, "cooldown_sec": 5, "api_event_type": 11,
-                                  "blur_face": True, "blur_plate": True},
+                                  "blur_face": True, "blur_plate": True, "class_conf": {"PERSON": 0.5}},
             # 사람 진입은 사람(추적 번호)마다 쿨다운 60초(12/16 사용자 결정 30 → 60, 12/10에 600 → 30).
+            # 사람 기준 0.5 → 0.4(12/26): 2호기 20:43:41 하차 구역에 선 작업자가 0.33~0.49로 잡혀 알람이 12초 늦었습니다.
             YT_ZONE_PERSON_EVENT: {"enabled": True, "cooldown_sec": 60, "api_event_type": 10,
-                                   "blur_face": True, "blur_plate": True},
+                                   "blur_face": True, "blur_plate": True, "class_conf": {"PERSON": 0.4}},
         },
         # NPU 모델. 키는 model_confidences·model_output_formats·model_engine_pool_sizes와 같습니다.
         # - MAIN_V2(speeding 640x384, SPEEDING_CLASS_NAMES): 과속 카메라의 차량·컨테이너·리치스태커·야드트럭.
@@ -477,9 +511,9 @@ def load_system_config():
         # 클래스는 이름(대소문자 무관, model_class_names) 또는 번호("7")로 적습니다.
         # - 메인 V2(speeding): 승용차·트럭·야드트럭 0.6, 컨테이너·리치스태커 0.5. plate는 적지 않아 버립니다(번호판은
         #   plate.dxnn). 사람·하반신(6·7번)은 모델에 들어오면 이름을 채우고 여기에 적습니다.
-        # - TOPDOWN 사람 기본값 0.25, YT 사람 기준 0.5, BACKREACH 기본값 0.5.
+        # - TOPDOWN 사람 기본값 0.25(이벤트마다의 사람 기준은 event_config.<이벤트>.class_conf), BACKREACH 기본값 0.5.
         # - PPU 출력 모델(얼굴)은 장치가 약 0.25 아래를 먼저 버려서 그보다 낮은 값은 효과가 없습니다.
-        # 검출한 뒤의 판정 기준은 이벤트 설정에 따로 있습니다(번호판 인식 plr.det_conf).
+        # 검출한 뒤의 판정 기준은 이벤트 설정에 따로 있습니다(event_config.<이벤트>.class_conf, 번호판 인식 plr.det_conf).
         "model_confidences": {
             "MAIN_V2": {"trunklinetruck": 0.6, "normalvehicle": 0.6, "container": 0.5, "reachstacker": 0.5,
                         "yardtruck": 0.6},
@@ -3142,6 +3176,8 @@ class BaseEventDetector:
         max_fps = None if cls.stream_all_frames else fps_cap(SYS_CFG["video_decode"]["fps_limit"], 10.0)
         return cls.stream_reader, max_fps, int(cls.stream_max_width)
 
+    class_conf = {}   # 이 이벤트의 클래스별 점수 기준 {클래스 번호: 기준}(Camera._rebuild_handlers가 event_class_conf로 채움)
+
     def __init__(self, config, roi_poly=None, roi_lines=None):
         self.config = config
         self.roi_poly = np.array(roi_poly, dtype=np.int32) if roi_poly and len(roi_poly) >= 3 else np.empty((0, 2), dtype=np.int32)
@@ -5687,8 +5723,7 @@ class ApronBackreachDetector(BackreachDetector):
         transfer.update(kwargs.get("infer_time"), kwargs.get("topdown_tracks"), self.roi_poly, frame.shape[1])
         if not transfer.apron_on:
             return []
-        # 안전콘 같은 낮은 점수의 사람으로 오알람이 나지 않게, 사람은 YT와 같은 0.5점부터 봅니다(2026-12-25).
-        rows = yt_topdown_rows(kwargs.get("topdown_tracks"))
+        rows = kwargs.get("topdown_tracks")
         person = TOPDOWN_CLASS_NAMES.index("PERSON")
         kwargs["topdown_tracks"] = [t for t in (rows if rows is not None else []) if int(t[6]) != person or not transfer.on_hatch(t)]
         events = super().process(tracks, track_map, frame, fid, backreach_on=1,
@@ -6062,14 +6097,6 @@ class TopdownDetector(BaseEventDetector):
             'topdown_tracks': ctx.t_topdown,
             'camera_key': cam.camera_key,
         }
-
-
-def yt_topdown_rows(rows):
-    """공유 모델에서 YT와 Apron Backreach에만 PERSON 0.5 기준을 적용합니다. 검출과 트랙 모두 마지막 두 열이 점수, 클래스입니다."""
-    if rows is None or not len(rows):
-        return rows
-    rows = np.asarray(rows)
-    return rows[(rows[:, -1] != TOPDOWN_CLASS_NAMES.index("PERSON")) | (rows[:, -2] >= 0.5)]
 
 
 # ============================================================================
@@ -14654,10 +14681,16 @@ class Camera:
                     SYS_CFG["event_config"].get(ename, {}),
                     (self.conf.get("event_config") or {}).get(ename, {}),
                 )
-                self.handlers[ename] = EVENT_REGISTRY[ename](config, self.roi_poly, self.roi_lines)
+                handler = self.handlers[ename] = EVENT_REGISTRY[ename](config, self.roi_poly, self.roi_lines)
+                model_key = "MAIN_V2" if ename == SPEEDING_EVENT else person_pass_model(self.events)
+                handler.class_conf = event_class_conf(ename, model_key, config.get("class_conf"))
+                names = model_class_names(model_key)
+                logger.info(f"[EVENT] CAM:{self.cam_id}({self.ip}) {ename} 점수 기준({model_key} 모델 기준에 더함): " + (", ".join(
+                    f"{names.get(k, k)}={v:g}" for k, v in sorted(handler.class_conf.items())) or "없음"))
         # YT 두 이벤트는 카메라의 양하 감시 상태 하나를 같이 봅니다. 둘 중 하나만 켜도 감시 상태는 돌고,
         # 판단 설정은 헤드압착(yt_head_crush) 설정을 우선합니다(사람 진입만 켜면 그 설정).
         yt_handlers = [self.handlers[name] for name in YT_EVENTS if name in self.handlers]
+        self.yt_class_conf = yt_handlers[0].class_conf if yt_handlers else {}
         self.yt_monitor = YTDischargeMonitor(yt_handlers[0].config, f"CAM:{self.cam_id}({self.ip})") \
             if yt_handlers else None
         if self.cam_id == 1:
@@ -15314,27 +15347,23 @@ class Camera:
         d_main_res = d_main_res if d_main_res is not None and len(d_main_res) else np.empty((0, 6))
         t_main = self.trk_main.update(d_main_res)
         t_main = t_main if len(t_main) else np.empty((0, 7))
-        t_speed = self.trk_speed.update(d_main_res) if SPEEDING_EVENT in self.handlers else np.empty((0, 7))
+        t_speed = self.trk_speed.update(keep_class_conf(d_main_res, self.handlers[SPEEDING_EVENT].class_conf)) \
+            if SPEEDING_EVENT in self.handlers else np.empty((0, 7))
         t_speed = t_speed if len(t_speed) else np.empty((0, 7))
         # topdown 추적은 프레임마다 한 번만 하고, topdown을 쓰는 이벤트가 이 결과(t_topdown)를 같이 받습니다.
         t_topdown = None
-        shared_tracks = BACKREACH_EVENT in self.handlers or (TOPDOWN_HAS_HATCH and APRON_BACKREACH_EVENT in self.handlers)
         if d_topdown is not None:
-            if self.yt_monitor is not None and not shared_tracks:
-                d_topdown = yt_topdown_rows(d_topdown)
             tracks = self.trk_topdown.update(d_topdown)
             t_topdown = tracks if len(tracks) else np.empty((0, 7))
         # YT 양하 감시 상태는 프레임마다 한 번 갱신하고, YT 두 이벤트가 그 결과(yt_snapshot)를 같이 받습니다.
         # 관제에서 YT 이벤트를 꺼도 화면 표시와 추론 빈도 판단을 위해 상태는 계속 갱신합니다.
         if self.yt_monitor is not None:
-            # Backreach와 함께 쓰는 카메라는 공용 트랙을 그대로 두고 YT 입력만 거릅니다.
-            yt_tracks = yt_topdown_rows(t_topdown) if shared_tracks else t_topdown
+            # 트랙은 이벤트들이 같이 쓰고, 점수는 이벤트마다 자기 기준(class_conf)으로 거릅니다.
             plc_now = plc_cps_now()
-            yt_snapshot = self.yt_monitor.update(fid, now_t, yt_tracks, self.roi_poly,
+            yt_snapshot = self.yt_monitor.update(fid, now_t, keep_class_conf(t_topdown, self.yt_class_conf), self.roi_poly,
                                                  self.roi_frame_shape[::-1] if self.roi_frame_shape else None,
                                                  plc_now["plc"], plc_now["lane"])
             self.yt_monitor.check_grid(now_t, fr)   # 격자 구역 카메라 밀림 확인(설정 주기마다)
-            yt_ctx = FrameContext(fr, fid, t_main, yt_tracks, yt_snapshot)
 
         now = time.time()
         current_alarms = {}
@@ -15361,7 +15390,9 @@ class Camera:
                     continue
                 kwargs = {
                     'privacy_tracks': topdown_privacy_tracks(t_topdown),
-                    'topdown_tracks': t_topdown,
+                    # backreach 모델은 추론 때 모델 클래스 이름으로 이미 거름(run_camera_inference)
+                    'topdown_tracks': (t_topdown if person_pass_model(self.events) == BACKREACH_MODEL
+                                       else keep_class_conf(t_topdown, handler.class_conf)),
                     'person_model': person_pass_model(self.events),   # 이벤트 기록용(backreach 검출도 topdown 번호로 바꿔 받음)
                     'backreach_on': br_state[0],
                     'signal_generation': br_state[1],
@@ -15372,11 +15403,11 @@ class Camera:
                     continue
                 kwargs = {
                     'privacy_tracks': topdown_privacy_tracks(t_topdown),
-                    'topdown_tracks': t_topdown,
+                    'topdown_tracks': keep_class_conf(t_topdown, handler.class_conf),
                     'infer_time': self._last_backreach_infer,
                 }
             elif ename in YT_EVENTS:
-                kwargs = handler.frame_inputs(self, yt_ctx)
+                kwargs = handler.frame_inputs(self, FrameContext(fr, fid, t_main, keep_class_conf(t_topdown, handler.class_conf), yt_snapshot))
 
             try:
                 # 핸들러 실행 (내부에서 과거 시점의 privacy_tracks를 저장하고 ev에 담아 반환해야 함)
@@ -16564,6 +16595,8 @@ def main():
                 else:
                     cam.last_topdown_res = detection_array(model.infer(fr))
                     if key == BACKREACH_MODEL:
+                        if BACKREACH_EVENT in cam.handlers:
+                            cam.last_topdown_res = keep_class_conf(cam.last_topdown_res, cam.handlers[BACKREACH_EVENT].class_conf)
                         cam.backreach_gate.observe(cam.cam_id, backreach_spreader(cam.last_topdown_res, w, h))
                         cam.last_topdown_res = backreach_rows(cam.last_topdown_res)
             d_topdown = cam.last_topdown_res
