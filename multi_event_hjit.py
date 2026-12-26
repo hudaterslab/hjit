@@ -4728,14 +4728,17 @@ def format_ai_fps_log(cam):
 class HatchBackreachGate:
     """같은 호기 카메라가 함께 쓰는 해치 작업 감시 상태입니다. 1번 TOPDOWN과 2·3번 스프레더로 정합니다(12-26).
     - 배 → Backreach: 1번에서 해치가 들리면 켜고, 2·3번에서 스프레더가 내려갔다가 충분히 높이 올라가면(내려놓음) 끕니다.
-    - Backreach → 배: 감시가 꺼져 있는데 2·3번에 스프레더가 보이면 해치를 가지러 온 것이라 켜고, 1번에서 해치가 초록 구역에 닿으면 끕니다.
+    - Backreach → 배: 켜는 것은 2·3번만 합니다(1번 혼자서는 못 켬). 감시가 꺼져 있는데 2·3번에 스프레더가 보이면 해치를 가지러 온 것이라
+      Backreach를 켜고, 그 스프레더가 올라가면 해치를 든 것이라 Apron도 켭니다. 1번에서 해치가 초록 구역에 닿으면 Backreach를,
+      초록 구역을 지나 배로 넘어가면 모두 끕니다.
     스프레더가 2·3번에 보이는 때는 해치를 내려놓거나 가지러 올 때뿐입니다. 내려놓고 끈 뒤에는 스프레더가 2·3번에서 한 번
-    사라져야 다시 켭니다(1번에서 다음 해치가 들리면 바로 켬). 2·3번 영상이 없으면 1번만으로 켜고 끕니다."""
+    사라져야 다시 켭니다(배에서 다음 해치가 들리면 바로 켬). 2·3번 영상이 없으면 배 → Backreach만 1번으로 켜고 끕니다."""
     SEEN_SEC = 1.0    # 2·3번에 스프레더가 이만큼 이어서 보이면 온 것으로 봅니다.
     GONE_SEC = 3.0    # 2·3번 모두에서 이만큼 안 보이면 떠난 것으로 봅니다.
-    RISE = 0.10       # 가장 낮았던 때보다 화면 높이의 이만큼 올라가면 내려놓고 올라간 것입니다(자리를 맞추느라 살짝 드는 것은 5% 이내).
+    RISE = 0.10       # 가장 낮았던 때보다 화면 높이의 이만큼 올라가면 내려놓거나 들고 올라간 것입니다(자리를 맞추느라 살짝 드는 것은 5% 이내).
     RISE_SEC = 0.5
     CARRY_SEC = 15.0  # 가지러 온 스프레더가 떠난 뒤 1번에서 해치가 확인되지 않을 때 끄기까지의 시간
+    LIFT_SEC = 60.0   # 해치를 들고 올라간 뒤에는 이만큼 기다립니다(3호기는 2·3번에서 사라지고 30초 뒤에야 1번에 해치가 보임).
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -4745,6 +4748,8 @@ class HatchBackreachGate:
         self._cams = {}       # 카메라 번호 → 스프레더 움직임(_new_track)
         self._mode = None     # 2·3번으로 켠 이유: "land"(내려놓으러 옴), "fetch"(가지러 옴)
         self._visit = False   # 스프레더가 2·3번에 와 있음
+        self._lift_last = 0.0  # 들고 올라간 뒤 2·3번에서 스프레더를 마지막으로 본 시각
+        self._lift_low = {}    # 카메라 번호 → 들고 올라가기 전 가장 낮았던 높이
         self._on = False
         self._zones = (False, False)   # (Apron, Backreach) 구역별 감시
         self._generation = 0
@@ -4752,13 +4757,14 @@ class HatchBackreachGate:
 
     @staticmethod
     def _new_track():
-        return {"since": None, "last": None, "bottom": None, "low": None, "rise": None}
+        return {"since": None, "last": None, "bottom": None, "low": None, "rise": None, "down": None}
 
     def _apply(self, reason, cam="1"):
         """1번 상태와 2·3번 상태를 합쳐 감시를 켜고 끕니다. 바뀔 때만 로그를 남깁니다."""
         on, apron, backreach, state = self._src[:4]
         backreach = backreach or self._mode is not None
-        on, zones, state = on or backreach, (apron, backreach), self._mode or state
+        apron = apron or self._lifted()
+        on, zones, state = on or backreach or apron, (apron, backreach), self._mode or state
         if on != self._on:
             self._on = on
             self._generation += int(on)
@@ -4769,6 +4775,17 @@ class HatchBackreachGate:
             logger.info(f"[APRON_BACKREACH] 구역 Apron={'ON' if apron else 'OFF'} Backreach={'ON' if backreach else 'OFF'} "
                         f"state={state} reason={reason} {self._measure}")
         self._zones = zones
+
+    def _lifted(self):
+        return self._source is not None and self._source.lifted
+
+    def _lift(self, cam, reason):
+        """2·3번에서 해치를 들고 올라감: Apron도 켭니다."""
+        self._lift_last = max(t["last"] for t in self._cams.values() if t["last"] is not None)
+        self._lift_low = {c: t["low"] for c, t in self._cams.items()   # 올라간 것을 본 카메라만
+                          if t["low"] and t["low"] - t["bottom"] >= self.RISE}
+        self._source.lifted = True
+        self._apply(reason, cam)
 
     def _set_source(self, on, apron, backreach, state, reason, generation):
         old, self._src = self._src, (on, apron, backreach, state, reason, generation)
@@ -4798,7 +4815,9 @@ class HatchBackreachGate:
                 return  # 타임아웃 뒤 캐시로 다시 켜지지 않음
             self._last_infer = source.last_infer
             self._measure = source.measurement()
-            self._set_source(source.on, source.apron_on, source.backreach_on, source.state, source.reason, source.generation)
+            self._set_source(source.on, source.on and source.apron_on, source.backreach_on, source.state, source.reason, source.generation)
+            if source.last_infer is not None:
+                self._tick(source.last_infer)   # 2·3번 영상이 끊겨도 시간이 지나면 꺼지게 합니다.
 
     def _landed(self, cam, reason):
         """내려놓음 확인: 2·3번 감시를 끄고, 1번에도 알려 Apron까지 함께 끄게 합니다."""
@@ -4819,12 +4838,26 @@ class HatchBackreachGate:
             bottom, score = spreader
             t = self._cams.setdefault(str(cam), self._new_track())
             if t["last"] is None or now - t["last"] > self.SEEN_SEC:
-                t["since"] = t["rise"] = None
+                t["since"] = t["rise"] = t["down"] = None
             t["since"] = now if t["since"] is None else t["since"]
             t["last"] = now
             if t["low"] is None or bottom > t["low"]:
                 t["low"] = bottom
             t["bottom"] = bottom
+            if self._lifted():
+                self._lift_last = now
+                low = self._lift_low.get(str(cam))
+                down = not self._src[0] and low is not None and bottom >= low - self.RISE / 2
+                t["down"] = (now if t["down"] is None else t["down"]) if down else None
+                if t["down"] is not None and now - t["down"] >= self.RISE_SEC:
+                    # 들었던 높이까지 다시 내려옴: Apron을 끄고, 다시 올라가면 켭니다.
+                    for other in self._cams.values():
+                        other["low"] = other["bottom"] = 0.0
+                        other["rise"] = other["down"] = None
+                    t["low"] = t["bottom"] = bottom
+                    self._source.lifted = False
+                    self._visit, self._mode = True, "fetch"
+                    self._apply(f"스프레더가 다시 내려옴(높이 {bottom:.2f})", cam)
             if not self._visit:
                 if now - t["since"] < self.SEEN_SEC:
                     return
@@ -4835,11 +4868,14 @@ class HatchBackreachGate:
                     self._visit, self._mode = True, "fetch"
                     self._apply(f"스프레더가 해치를 가지러 옴(점수 {score:.2f})", cam)
                 return
-            if self._mode != "land":
+            if self._mode is None or self._mode == "fetch" and (self._source is None or self._lifted()):
                 return
             t["rise"] = (now if t["rise"] is None else t["rise"]) if t["low"] - bottom >= self.RISE else None
             if t["rise"] is not None and now - t["rise"] >= self.RISE_SEC:
-                self._landed(cam, f"내려놓고 스프레더 상승(높이 {t['low']:.2f} → {bottom:.2f})")
+                if self._mode == "land":
+                    self._landed(cam, f"내려놓고 스프레더 상승(높이 {t['low']:.2f} → {bottom:.2f})")
+                else:
+                    self._lift(cam, f"해치를 들고 스프레더 상승(높이 {t['low']:.2f} → {bottom:.2f})")
 
     def _tick(self, now):
         """시간이 지나 바뀌는 것: 1번 수신 중단, 2·3번에서 스프레더가 떠남."""
@@ -4848,6 +4884,11 @@ class HatchBackreachGate:
                 self._set_source(False, False, False, ApronHatchTransfer.IDLE, "HATCH 모델 없음", self._src[5])
             elif self._last_infer is None or now - self._last_infer > ApronHatchTransfer.INPUT_TIMEOUT_SEC:
                 self._set_source(False, False, False, ApronHatchTransfer.IDLE, "TOPDOWN 수신 중단", self._src[5])
+        if self._lifted() and self._src[0]:
+            self._lift_last = now   # 1번이 해치를 보고 있는 동안은 시간을 세지 않습니다.
+        elif self._lifted() and now - self._lift_last >= self.LIFT_SEC:
+            self._source.lifted, self._mode = False, None
+            self._apply(f"해치를 든 스프레더가 떠남 {self.LIFT_SEC:.0f}초", next(iter(self._lift_low), "2"))
         seen = [(t["last"], cam) for cam, t in self._cams.items() if t["last"] is not None]
         gone, cam = (now - max(seen)[0], max(seen)[1]) if seen else (float("inf"), "2")
         if gone < self.GONE_SEC:
@@ -4860,8 +4901,14 @@ class HatchBackreachGate:
                 else:
                     self._mode = None      # 올라가는 것을 못 봤으면(가려짐·미검출) 1번 판정을 따릅니다.
                     self._apply("스프레더가 안 보여 1번 판정을 따름", cam)
+            elif self._mode == "fetch":
+                if self._source is not None and not self._lifted() and any(
+                        t["low"] - t["bottom"] >= self.RISE for t in self._cams.values()):
+                    self._lift(cam, "해치를 들고 올라간 뒤 스프레더가 안 보임")
+                for t in self._cams.values():
+                    t["low"] = t["bottom"] = 0.0   # 다시 오면 그때부터 새로 잽니다.
         if self._mode == "fetch":
-            if gone >= self.CARRY_SEC and not self._src[0]:
+            if gone >= self.CARRY_SEC and not self._src[0] and not self._lifted():
                 self._mode = None
                 self._apply(f"해치를 가지러 온 스프레더가 떠남 {self.CARRY_SEC:.0f}초", cam)
             return
@@ -5026,6 +5073,8 @@ class ApronHatchTransfer:
         self.state = self.IDLE
         self.generation = 0
         self.landed_generation = None   # 2·3번에서 내려놓고 올라간 것을 확인한 운반 번호(HatchBackreachGate가 적음)
+        self.lifted = False             # 2·3번에서 해치를 들고 올라간 것을 봄(HatchBackreachGate가 적음). Backreach → 배는 이때만 켭니다.
+        self.held = []                  # 이번 프레임에 스프레더 중심이 든 해치 상자
         self.last_infer = None
         self.lengths = (None, None, None, None)
         self.scores = {}   # 이번 프레임 해치 번호 → 점수
@@ -5037,8 +5086,8 @@ class ApronHatchTransfer:
 
     @property
     def apron_on(self):
-        """1번 초록 ROI 감시. 배에서 온 해치가 ROI를 완전히 넘어가면 끕니다."""
-        return self.on and not (self.state == self.TO_LAND and self.passed)
+        """1번 초록 ROI 감시. 배에서 온 해치가 ROI를 완전히 넘어가면 끕니다. Backreach에서 가는 해치는 2·3번에서 들고 올라갈 때부터 켭니다."""
+        return self.lifted or self.on and not (self.state == self.TO_LAND and self.passed)
 
     @property
     def backreach_on(self):
@@ -5047,12 +5096,12 @@ class ApronHatchTransfer:
 
     @property
     def direction(self):
-        return self.state if self.on else None
+        return self.state if self.on else self.TO_SHIP if self.lifted else None
 
     @property
     def needs_inference(self):
         # 3fps 대기 중에도 해치나 왼쪽 스프레더가 보이면 1초·2초 판정에 새 프레임을 씁니다.
-        return self.on or self.check_left or bool(self.hold or self.history or self.raised)
+        return self.on or self.lifted or self.check_left or bool(self.hold or self.history or self.raised)
 
     def measurement(self):
         sp, lid, rs, rh = self.lengths
@@ -5060,9 +5109,11 @@ class ApronHatchTransfer:
             return "-" if v is None else f"{v:.3f}"
         return f"sp_h={fmt(sp)} hatch_h={fmt(lid)} sp_ratio={fmt(rs)} hatch_ratio={fmt(rh)}"
 
-    def _set(self, state, reason):
+    def _set(self, state, reason, keep_lift=False):
         if not self.on and state in (self.TO_LAND, self.TO_SHIP):
             self.generation += 1
+        if state == self.TO_LAND or self.state == self.TO_SHIP and not keep_lift:
+            self.lifted = False   # Backreach → 배 운반이 끝났거나 배에서 새 해치가 옴
         self.state, self.reason = state, reason
         self.tid = self.last_box = self.last_seen = None
         self.crossed = self.landed_side = self.saw_backreach = False
@@ -5077,6 +5128,7 @@ class ApronHatchTransfer:
         self.base = self.hold = self.lost_from = None
         self.start_heights = (None, None)
         self.returned_to_ship = False
+        self.outbound = None   # 2·3번이 못 본 채 Backreach에서 배로 가는 해치를 ROI에서 마지막으로 본 시각
         self.passed = False
         self.pass_since = self.away_since = None
         self.load = self.load_sp = None   # 매달린 해치의 마지막 자리와 그때 스프레더 중심 x
@@ -5088,7 +5140,7 @@ class ApronHatchTransfer:
 
     def reset(self, reason="입력 초기화"):
         self.last_infer = None
-        self._set(self.IDLE, reason)
+        self._set(self.IDLE, reason, keep_lift=True)   # 옮기는 중 영상이 잠깐 끊겨도 2·3번에서 든 것은 잊지 않습니다.
 
     @staticmethod
     def _cx(box):
@@ -5181,6 +5233,9 @@ class ApronHatchTransfer:
     def on_hatch(self, box):
         """매달린 해치 안에 거의 다 든 상자인지. 위에서 보면 해치 밑은 가려지므로 그 안에서 잡힌 사람은 해치 표면입니다(12/26).
         해치를 잠깐 놓친 1초까지는 스프레더를 따라 옮겨서 봅니다. 내려놓고 스프레더만 올라가면 실제로 올라간 사람일 수 있어 빼지 않습니다."""
+        if self.lifted and not self.on:   # 1번이 해치를 따라가기 전: 이번 프레임에 스프레더가 문 해치로 봅니다.
+            return any(max(0.0, min(box[2], b[2]) - max(box[0], b[0])) * max(0.0, min(box[3], b[3]) - max(box[1], b[1]))
+                       >= self.ON_HATCH * max(1e-6, (box[2] - box[0]) * (box[3] - box[1])) for b in self.held)
         if not self.on or self.apart >= 2 or not self.load_ends or self.last_infer - self.load_ends[-1][0] > self.MISS_SEC:
             return False
         _, left, right, top, bottom, *_ = zip(*self.load_ends)
@@ -5219,6 +5274,9 @@ class ApronHatchTransfer:
         self.back_since = now if self.back_since is None else self.back_since
         if now - self.back_since < self.LIFT_HOLD_SEC:
             return None
+        if not self.lifted:
+            self.outbound = now
+            return None   # 2·3번에서 스프레더가 올라간 것을 못 봤으면 1번 혼자 켜지 않습니다(1호기 12/26 16:01 오탐).
         box, low = boxes[tid], min(low)
         self._set(self.TO_SHIP, f"Backreach 해치 들림(높이 {sh / low[0]:.2f}배)")
         self.start_heights = low
@@ -5231,7 +5289,14 @@ class ApronHatchTransfer:
         box = self._back_lifted(now, boxes, sp, left)
         if box is not None:
             return box
-        if self.state == self.IDLE:
+        if self.outbound is not None:
+            # 2·3번이 못 본 채 배로 가는 해치는 ROI를 벗어날 때까지 배에서 온 해치로 보지 않습니다.
+            if any(box_overlaps_polygon(b, contour) for b in self.held):
+                self.outbound = now
+            elif now - self.outbound > self.MISS_SEC:
+                self.outbound = self.raised = None
+                self.lift.clear()
+        if self.state == self.IDLE and self.outbound is None:
             if self._lifted(now, boxes, sp, contour, width) is not None:
                 self.raised = [now, *min(self.lift, key=lambda x: x[1])[1:3], now]
             tid = self._arrived(now, boxes, sp, contour)
@@ -5264,7 +5329,7 @@ class ApronHatchTransfer:
             if self.returned_to_ship and from_ship and not raised and not box_overlaps_polygon(box, contour):
                 continue
             to_land = dx < 0 if in_lane and moved else from_ship
-            if to_land and self.state != self.IDLE:
+            if to_land and (self.state != self.IDLE or self.outbound is not None):
                 continue
             if to_land:
                 # 스프레더가 물고 있는 해치가 Apron에 끊기지 않고 걸쳐 있을 때만 켭니다. 배 위에서만 움직인 상자로는 켜지 않습니다.
@@ -5286,6 +5351,9 @@ class ApronHatchTransfer:
                 self.carry_since = now if self.carry_since is None else self.carry_since
                 if now - self.carry_since < self.LIFT_HOLD_SEC:
                     continue
+            if not to_land and not self.lifted:
+                self.outbound = now
+                continue   # 2·3번에서 스프레더가 올라간 것을 못 봤으면 1번 혼자 켜지 않습니다.
             reason = "해치 들림" if raised else f"해치 이동 dx={dx:.1f}"
             self._set(self.TO_LAND if to_land else self.TO_SHIP, reason)
             self.start_heights = (recent[0][2], self._height(base))
@@ -5497,6 +5565,7 @@ class ApronHatchTransfer:
             elif best is None or t[5] > best[5]:
                 best = t
         sp = best[:4] if best is not None else None
+        self.held = [b for b in boxes.values() if sp is not None and _yt_point_in_box(_yt_center(sp), b)]
         left, inside = self._location(sp, contour)
         # 스프레더가 Backreach 쪽에 있으면 매 프레임 확인해야 들리는 순간을 놓치지 않습니다.
         self.check_left = not self.on and left
