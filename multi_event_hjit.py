@@ -4886,6 +4886,17 @@ class ApronHatchTransfer:
     LIFT_RATIO = 1.15
     LIFT_SHAPE_TOL = 0.15   # 해치 길이 ÷ 스프레더 길이가 이만큼 넘게 바뀌면 함께 올라온 것이 아님
     LIFT_WIDTH_40FT_M = 9.0
+    # 빈 스프레더가 올라올 때 열린 선창·컨테이너 더미를 해치로 잘못 봐 켜지던 것을 막습니다(12/26). 잘못 본 상자는 점수가 낮고
+    # 스프레더가 움직여도 제자리에 있습니다. 점수가 높으면 바로 켜고, 낮으면 스프레더와 같이 옮겨지는 것까지 보고 켭니다.
+    LIFT_SURE_SCORE = 0.8
+    LIFT_MOVE = 0.03        # 같이 옮겨지는지 보기 시작하는 스프레더 이동(화면 폭 비율)
+    LIFT_FOLLOW = 0.6       # 해치가 스프레더 이동의 이만큼 이상 따라와야 함
+    LIFT_EDGE = 0.2         # 점수가 낮으면 해치 왼쪽 끝이 스프레더보다 이만큼(스프레더 높이 대비) 육지 쪽에 있어야 함. 빈 스프레더에 붙어 그려진 가짜 상자를 거름
+    # 사람 상자가 매달린 해치 안에 이만큼 들어 있으면 해치 위의 무늬·부품·그림자로 봅니다. 해치 상자는 프레임마다 폭이 크게
+    # 흔들려(12/26 3호기 332 ↔ 528px), 최근 이 시간 동안 스프레더에서 가장 멀리까지 보인 끝을 씁니다.
+    ON_HATCH = 0.8
+    ON_HATCH_SEC = 3.0
+    ON_HATCH_APART = 1.25   # 스프레더만 이만큼 더 커지면 해치를 내려놓고 올라간 것. 그때부터 해치 위 사람도 알람
     # Backreach에서 드는 해치도 스프레더와 같은 비율로 커질 때만 켭니다(12/25). 바닥 해치 한 장과 두 장을 번갈아 잡거나 화면 왼쪽 끝을
     # 스프레더로 잘못 잡아 켜지던 것을 막습니다. 들면 곧 화면 왼쪽으로 잘려 나가므로 배 쪽보다 조금만 커져도 켭니다.
     BACK_LIFT_RATIO = 1.06
@@ -4900,6 +4911,7 @@ class ApronHatchTransfer:
         self.landed_generation = None   # 2·3번에서 내려놓고 올라간 것을 확인한 운반 번호(HatchBackreachGate가 적음)
         self.last_infer = None
         self.lengths = (None, None, None, None)
+        self.scores = {}   # 이번 프레임 해치 번호 → 점수
         self.reset()
 
     @property
@@ -4950,6 +4962,10 @@ class ApronHatchTransfer:
         self.passed = False
         self.pass_since = self.away_since = None
         self.load = self.load_sp = None   # 매달린 해치의 마지막 자리와 그때 스프레더 중심 x
+        self.load_ends = deque()          # 매달린 해치를 실제로 본 (시각, 스프레더 중심에서 왼쪽·오른쪽 끝까지, 위, 아래)
+        self.sp_x = None                  # 스프레더 중심 x(잠깐 안 보이면 마지막 값)
+        self.load_ratio = None            # 이번 운반에서 가장 작았던 스프레더 ÷ 해치 높이
+        self.apart = 0                    # 스프레더만 올라가 있는 연속 프레임 수
 
     def reset(self, reason="입력 초기화"):
         self.last_infer = None
@@ -5018,15 +5034,37 @@ class ApronHatchTransfer:
             return None
         tid, box = max(held, key=lambda x: (x[1][2] - x[1][0]) * (x[1][3] - x[1][1]))
         sh, hh = self._height(sp), self._height(box)
-        self.lift.append((now, sh, hh))
-        _, low_sh, low_hh = min(self.lift, key=lambda x: x[1])
+        self.lift.append((now, sh, hh, _yt_center(sp)[0], box[0], self.scores.get(tid, 0.0), tid))
+        _, low_sh, low_hh, *_ = min(self.lift, key=lambda x: x[1])
         lifted = (sp[2] < width * 0.997 and self._hatch_sized(sp, box, self.LIFT_WIDTH_40FT_M)
-                  and sh >= self.LIFT_RATIO * low_sh and abs((hh / sh) / (low_hh / low_sh) - 1) <= self.LIFT_SHAPE_TOL)
+                  and sh >= self.LIFT_RATIO * low_sh and abs((hh / sh) / (low_hh / low_sh) - 1) <= self.LIFT_SHAPE_TOL
+                  and (self._lift_sure(now) or (sp[0] - box[0] >= self.LIFT_EDGE * sh and self._lift_follows(width))))
         if not lifted:
             self.lift_since = None
             return None
         self.lift_since = now if self.lift_since is None else self.lift_since
         return tid if now - self.lift_since >= self.LIFT_HOLD_SEC else None
+
+    def on_hatch(self, box):
+        """매달린 해치 안에 거의 다 든 상자인지. 위에서 보면 해치 밑은 가려지므로 그 안에서 잡힌 사람은 해치 표면입니다(12/26).
+        해치를 잠깐 놓친 1초까지는 스프레더를 따라 옮겨서 봅니다. 내려놓고 스프레더만 올라가면 실제로 올라간 사람일 수 있어 빼지 않습니다."""
+        if not self.on or self.apart >= 2 or not self.load_ends or self.last_infer - self.load_ends[-1][0] > self.MISS_SEC:
+            return False
+        _, left, right, top, bottom = zip(*self.load_ends)
+        x1, y1, x2, y2 = self.sp_x + min(left), top[-1], self.sp_x + max(right), bottom[-1]
+        inside = max(0.0, min(box[2], x2) - max(box[0], x1)) * max(0.0, min(box[3], y2) - max(box[1], y1))
+        return inside >= self.ON_HATCH * max(1e-6, (box[2] - box[0]) * (box[3] - box[1]))
+
+    def _lift_sure(self, now):
+        """최근 1초 동안 해치 점수가 계속 높았는지."""
+        recent = [x[5] for x in self.lift if now - x[0] <= 1.0]
+        return len(recent) >= 3 and float(np.median(recent)) >= self.LIFT_SURE_SCORE
+
+    def _lift_follows(self, width):
+        """스프레더가 육지 쪽으로 온 만큼 해치 왼쪽 끝도 따라왔는지. 오른쪽 끝은 화면에 잘려 쓰지 않습니다."""
+        x, edge, _, tid = self.lift[-1][3:]
+        moved = [(e[4] - edge) / (e[3] - x) for e in self.lift if e[6] == tid and e[3] - x >= self.LIFT_MOVE * width]
+        return len(moved) >= 3 and float(np.median(moved)) >= self.LIFT_FOLLOW
 
     def _back_lifted(self, now, boxes, sp, left):
         """Backreach에서 스프레더와 해치가 같은 비율로 함께 커지면(실제로 들림) 켜고 그 해치 상자를 냅니다."""
@@ -5064,7 +5102,7 @@ class ApronHatchTransfer:
         if tid is not None:
             low, box = min(self.lift, key=lambda x: x[1]), boxes[tid]
             self._set(self.TO_LAND, f"해치 들림(높이 {self._height(sp) / low[1]:.2f}배)")
-            self.start_heights = low[1:]
+            self.start_heights = low[1:3]
             self.tid = tid
             self.crossed = box_overlaps_polygon(box, contour)
             return box
@@ -5228,6 +5266,14 @@ class ApronHatchTransfer:
             return
         if seen:
             self.load, self.load_sp = load, x
+            if x is not None:
+                self.load_ends.append((now, load[0] - x, load[2] - x, load[1], load[3]))
+                ratio = self._height(sp) / self._height(load)
+                self.load_ratio = ratio if self.load_ratio is None else min(self.load_ratio, ratio)
+                self.apart = self.apart + 1 if ratio >= self.ON_HATCH_APART * self.load_ratio else 0
+        self.sp_x = self.sp_x if x is None else x
+        while self.load_ends and now - self.load_ends[0][0] > self.ON_HATCH_SEC:
+            self.load_ends.popleft()
         over = box_overlaps_polygon(load, contour)
         wait = self.ZONE_SEC
         if self.state == self.TO_SHIP:
@@ -5283,7 +5329,7 @@ class ApronHatchTransfer:
         if self.last_infer is not None and now - self.last_infer > self.INPUT_TIMEOUT_SEC:
             self.reset("TOPDOWN 수신 중단")
         self.last_infer = now
-        boxes = {}
+        boxes, self.scores = {}, {}
         best = None
         for t in tracks:
             if t[6] not in (TOPDOWN_HATCH_ID, self.SPREADER):
@@ -5292,6 +5338,7 @@ class ApronHatchTransfer:
                 continue
             if t[6] == TOPDOWN_HATCH_ID:
                 boxes[int(t[4])] = tuple(t[:4])
+                self.scores[int(t[4])] = float(t[5])
             elif t[2] - t[0] < self.EDGE_WIDTH_1280 * width / 1280 and t[5] < self.EDGE_SCORE:
                 continue
             elif best is None or t[5] > best[5]:
@@ -5323,7 +5370,11 @@ class ApronHatchTransfer:
         self._pass(now, boxes, sp, box, contour)
         if self.state == self.TO_LAND and self.passed:
             # 내려놓는 것을 못 보고 다음 작업이 시작된 경우: Backreach에서 다시 들면 그쪽으로 바꾸고, 스프레더가 배 쪽으로 가면 끝냅니다.
-            if box is None and self._back_lifted(now, boxes, sp, left) is not None:
+            lifted = self._back_lifted(now, boxes, sp, left) if box is None else None
+            if lifted is not None:
+                self.last_box, self.last_seen = lifted, now
+                self.other_tids = set(boxes) - {self.tid}
+                self._pass(now, boxes, sp, lifted, contour)
                 return
             away = sp is not None and _yt_center(sp)[0] > (contour[:, 0].min() + contour[:, 0].max()) / 2
             self.away_since = (now if self.away_since is None else self.away_since) if away else None
@@ -5382,7 +5433,9 @@ class ApronBackreachDetector(BackreachDetector):
         if not transfer.apron_on:
             return []
         # 안전콘 같은 낮은 점수의 사람으로 오알람이 나지 않게, 사람은 YT와 같은 0.5점부터 봅니다(2026-12-25).
-        kwargs["topdown_tracks"] = yt_topdown_rows(kwargs.get("topdown_tracks"))
+        rows = yt_topdown_rows(kwargs.get("topdown_tracks"))
+        person = TOPDOWN_CLASS_NAMES.index("PERSON")
+        kwargs["topdown_tracks"] = [t for t in (rows if rows is not None else []) if int(t[6]) != person or not transfer.on_hatch(t)]
         events = super().process(tracks, track_map, frame, fid, backreach_on=1,
                                  signal_generation=transfer.generation, person_model=TOPDOWN_MODEL, **kwargs)
         for event in events:
