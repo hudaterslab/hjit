@@ -680,6 +680,27 @@ def box_overlaps_polygon(box, contour):
     )
 
 
+def box_ratio_in_polygon(box, contour):
+    """박스 넓이 중 ROI 안에 든 비율(0~1). 다각형을 박스의 네 변으로 차례로 잘라 남은 넓이를 잽니다. 오목한 ROI도 됩니다."""
+    x1, y1, x2, y2 = map(float, box)
+    if not np.isfinite([x1, y1, x2, y2]).all() or x2 <= x1 or y2 <= y1:
+        return 0.0
+    points = [(float(x), float(y)) for x, y in contour]
+    for axis, limit, sign in ((0, x1, 1), (0, x2, -1), (1, y1, 1), (1, y2, -1)):
+        kept = []
+        for index, end in enumerate(points):
+            start = points[index - 1]
+            a, b = (start[axis] - limit) * sign, (end[axis] - limit) * sign
+            if (a >= 0) != (b >= 0):
+                rate = a / (a - b)
+                kept.append((start[0] + (end[0] - start[0]) * rate, start[1] + (end[1] - start[1]) * rate))
+            if b >= 0:
+                kept.append(end)
+        points = kept
+    area = abs(sum(points[i - 1][0] * p[1] - p[0] * points[i - 1][1] for i, p in enumerate(points))) / 2
+    return min(1.0, area / ((x2 - x1) * (y2 - y1)))
+
+
 # 과속 카메라 메인 검출에서 화면 넓이의 이 비율을 넘는 박스는 비·적외선 노이즈로 보고 버립니다.
 # 가까이 온 트럭은 화면 절반을 넘으므로(번호판이 가장 커질 때) 0.9로 둡니다.
 SPEEDING_MAX_BOX_AREA_FRAC = 0.9
@@ -4799,8 +4820,9 @@ class HatchBackreachGate:
 
 class BackreachDetector(BaseEventDetector):
     """Backreach 감시. 감시 ON(해치 작업 중, HatchBackreachGate)이면 사람·차량·YT(ALARM_CLASSES) 중
-    bbox가 다각형 ROI와 조금이라도 겹치거나 경계에 닿는 객체를 이벤트로 냅니다.
-    중심점·하단점 기준이 아니고, 오목한 ROI도 그대로 판정합니다. 빈 ROI에서는 이벤트가 없습니다.
+    다각형 ROI에 들어온 객체를 이벤트로 냅니다(roi_match). 사람은 bbox가 조금이라도 겹치거나 경계에 닿으면 바로,
+    샤시는 bbox 중심이 ROI 안일 때, YT 헤드·차량은 bbox 아래 절반의 30% 이상이 ROI 안일 때 3장 이어지면 냅니다.
+    오목한 ROI도 그대로 판정합니다. 빈 ROI에서는 이벤트가 없습니다.
     검출은 backreach 모델(YT 이벤트를 같이 켠 카메라는 topdown)이고 클래스 번호는 topdown 것으로 맞춰
     받습니다(backreach_rows).
     사람과 차량(YT 포함)은 각각 기본 600초 동안 재경보를 제한하고, 같은 객체의 중복 경보도 막습니다."""
@@ -4813,10 +4835,45 @@ class BackreachDetector(BaseEventDetector):
     # 스프레더·매단 컨테이너가 백리치에 닿아도 그 자체로는 알람하지 않습니다.
     ALARM_CLASSES = frozenset(TOPDOWN_CLASS_NAMES.index(n) for n in
                               ("PERSON", "VEHICLE", "YT_HEADER", "YT_CHASSIS_EMPTY", "YT_CHASSIS_HALF"))
+    # 옆 차선을 지나가는 YT의 bbox 모서리만 ROI에 닿아도 울리던 것을 막습니다(2026-12-26, 알람 영상 119개로 비교해 정함).
+    # 샤시는 길고 비스듬해서 bbox 모서리에 빈 바닥이 많이 들어가므로 중심으로, 나머지 차량은 바퀴가 있는 아래 절반으로 봅니다.
+    CENTER_CLASSES = frozenset(TOPDOWN_CLASS_NAMES.index(n) for n in ("YT_CHASSIS_EMPTY", "YT_CHASSIS_HALF"))
+    PERSON_ID = TOPDOWN_CLASS_NAMES.index("PERSON")
+    LOWER_HALF_RATIO = 0.3
+    HOLD_FRAMES = 3        # 차량은 이만큼 이어서 들어와 있어야 냅니다(감시 ON에서는 초당 약 10장 추론, 약 0.3초)
+    HOLD_GAP_SEC = 0.35    # 이 시간보다 짧게 끊긴 것은 이어진 것으로 봅니다
+
+    def __init__(self, config, roi_poly=None, roi_lines=None):
+        super().__init__(config, roi_poly, roi_lines)
+        self.entered = {}   # 차량 추적 번호 → (들어와 있던 장수, 마지막 시각)
+
+    def roi_match(self, box, class_id, contour):
+        """ROI에 들어온 것으로 본 기준 이름. 안 들어왔으면 None."""
+        if not box_overlaps_polygon(box, contour):
+            return None
+        if class_id == self.PERSON_ID:
+            return 'bbox_overlap'
+        x1, y1, x2, y2 = box
+        if class_id in self.CENTER_CLASSES:
+            center = ((x1 + x2) / 2, (y1 + y2) / 2)
+            return 'bbox_center' if cv2.pointPolygonTest(contour, center, False) >= 0 else None
+        lower = box_ratio_in_polygon((x1, (y1 + y2) / 2, x2, y2), contour)
+        return 'bbox_lower_half' if lower >= self.LOWER_HALF_RATIO else None
+
+    def _held(self, tid, now):
+        """차량이 HOLD_FRAMES장 이어서 들어와 있었는지."""
+        count, last = self.entered.get(tid, (0, now))
+        count = count + 1 if now - last < self.HOLD_GAP_SEC else 1
+        self.entered[tid] = (count, now)
+        return count >= self.HOLD_FRAMES
 
     def process(self, tracks, track_map, frame, fid, **kwargs):
         if kwargs.get('backreach_on') != 1:
+            self.entered.clear()
             return []
+        now = kwargs.get('infer_time')
+        now = time.monotonic() if now is None else now
+        self.entered = {tid: v for tid, v in self.entered.items() if now - v[1] < self.HOLD_GAP_SEC}
         contour = polygon_contour(self.roi_poly)
         if contour is None:
             return []
@@ -4826,9 +4883,10 @@ class BackreachDetector(BaseEventDetector):
         tracks = kwargs.get('topdown_tracks')
         for t in (tracks if tracks is not None else []):
             box = [float(v) for v in t[:4]]
-            if int(t[6]) not in self.ALARM_CLASSES or not box_overlaps_polygon(box, contour):
-                continue
             raw_tid, score, class_id = int(t[4]), float(t[5]), int(t[6])
+            match = self.roi_match(box, class_id, contour) if class_id in self.ALARM_CLASSES else None
+            if match is None or (match != 'bbox_overlap' and not self._held(raw_tid, now)):
+                continue
             tid = TOPDOWN_TID_BASE + raw_tid
             model = kwargs.get('person_model')
             label = topdown_label(class_id, model)
@@ -4845,14 +4903,14 @@ class BackreachDetector(BaseEventDetector):
                              'class_id': class_id, 'raw_tid': raw_tid}],
                 'decision_trace': {
                     'detector': 'BackreachDetector',
-                    'reason': 'hatch_transfer_and_bbox_overlaps_roi',
+                    'reason': 'hatch_transfer_and_bbox_overlaps_roi' if match == 'bbox_overlap' else 'hatch_transfer_and_vehicle_in_roi',
                     'backreach_on': 1,
                     'signal_generation': kwargs.get('signal_generation'),
                     'model': model,
                     'raw_tid': raw_tid,
                     'class_id': class_id,
                     'score': score,
-                    'roi_match': 'bbox_overlap',
+                    'roi_match': match,
                 },
             })
         return triggered
@@ -5427,6 +5485,10 @@ class ApronBackreachDetector(BackreachDetector):
     def __init__(self, config, roi_poly=None, roi_lines=None):
         super().__init__(config, roi_poly, roi_lines)
         self.transfer = ApronHatchTransfer()
+
+    def roi_match(self, box, class_id, contour):
+        # 위에서 내려다보는 1번 카메라는 사람·차량 모두 ROI에 닿으면 바로 냅니다.
+        return 'bbox_overlap' if box_overlaps_polygon(box, contour) else None
 
     def process(self, tracks, track_map, frame, fid, **kwargs):
         transfer = self.transfer
@@ -15109,6 +15171,7 @@ class Camera:
                     'person_model': person_pass_model(self.events),   # 이벤트 기록용(backreach 검출도 topdown 번호로 바꿔 받음)
                     'backreach_on': br_state[0],
                     'signal_generation': br_state[1],
+                    'infer_time': self._last_backreach_infer,
                 }
             elif ename == APRON_BACKREACH_EVENT:
                 if not TOPDOWN_HAS_HATCH:
