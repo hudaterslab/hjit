@@ -2758,6 +2758,10 @@ def analysis_pre_sec():
     return max(float(SYS_CFG["REC_PRE_SEC"]), float(SYS_CFG["video_record"]["analysis_pre_sec"]))
 
 
+# 1번 카메라(해치 운반을 보고 Backreach 감시를 켜고 끄는 카메라)의 녹화기. 2·3번 Backreach 영상에 그 시각의 1번 화면을 작게 넣습니다.
+CAM1_RECORDER = {"rec": None}
+
+
 class VideoRecorder:
     """이벤트 영상 녹화기(카메라마다 하나).
 
@@ -2767,9 +2771,14 @@ class VideoRecorder:
     """
     # 녹화 스레드에 쌓아 둘 화면 수 상한(초당 10장 30초 분량). 정상일 때는 바로 비워져 닿지 않고, 저장이 밀릴 때 메모리를 지킵니다.
     MAX_QUEUED_FRAMES = 300
+    # 2·3번 Backreach 영상 오른쪽 위에 넣는 1번 카메라 화면(12/26 사용자 요청): 가로·세로 1/3, 이벤트 이름 글자 아래(화면 높이 비율).
+    # 그 시각과 CAM1_MAX_GAP초 넘게 차이 나는 화면(1번 카메라 끊김)은 넣지 않습니다. 2·3번 녹화 화면은 가로 640이라 그대로 넣으면
+    # 1번 화면이 뭉개져, 이 영상만 가로 CAM1_VIDEO_WIDTH로 키워 저장합니다.
+    CAM1_SCALE, CAM1_TOP, CAM1_MAX_GAP, CAM1_VIDEO_WIDTH = 1 / 3, 0.075, 1.5, 1280
 
     def __init__(self, ip):
         self.ip = ip
+        self.cam1_error_logged = False
         self.pre_sec = float(SYS_CFG["REC_PRE_SEC"])
         self.post_sec = float(SYS_CFG["REC_POST_SEC"])
         # 최근 화면은 앞 pre_sec(+2초 여유)만큼만 시각 기준으로 남깁니다. 초당 15장으로 쳐도 넘지 않게 개수 상한도 둡니다.
@@ -2827,6 +2836,11 @@ class VideoRecorder:
         now = time.time() if now is None else now
         clip = {"event": event_name, "meta": event_meta, "time": now, "start": now - self.pre_sec,
                 "end": now + self.post_sec, "fps": 3.0}
+        cam1 = CAM1_RECORDER["rec"]
+        if event_name == BACKREACH_EVENT and cam1 is not None and cam1 is not self:
+            # 앞 구간의 1번 화면은 저장하는 동안 1번 버퍼에서 지워질 수 있어 지금 잡아 둡니다(화면 복사 없음).
+            with cam1.lock:
+                clip["cam1_pre"] = deque(item for item in cam1.buffer if item[2] >= clip["start"] - self.CAM1_MAX_GAP)
         with self.lock:
             pre_frames = [item for item in self.buffer if item[2] >= clip["start"]]
             if event_name != SPEEDING_EVENT and self.infer_history:
@@ -2959,9 +2973,50 @@ class VideoRecorder:
         state["infer_last"] = ts
         state["infer_frames"] += 1
 
+    def _cam1_frame(self, clip, ts):
+        """ts 순간의 1번 카메라 녹화 화면. CAM1_MAX_GAP초 안에 없으면 None."""
+        found = None
+        if ts <= clip["time"]:
+            pre = clip["cam1_pre"]
+            while len(pre) > 1 and pre[1][2] <= ts:
+                pre.popleft()
+            found = pre[0] if pre else None
+        else:
+            clip["cam1_pre"].clear()
+            cam1 = CAM1_RECORDER["rec"]   # 1번 카메라가 핫스왑되면 새 녹화기
+            if cam1 is not None:
+                with cam1.lock:
+                    found = next((item for item in reversed(cam1.buffer) if item[2] <= ts), None)
+        return found[0] if found is not None and abs(ts - found[2]) <= self.CAM1_MAX_GAP else None
+
+    def _with_cam1(self, clip, frame, ts):
+        """2·3번 Backreach 영상 화면을 키우고 오른쪽 위에 같은 시각의 1번 카메라 화면을 넣은 그림. 1번 화면이 없으면 키우기만 합니다."""
+        k = self.CAM1_VIDEO_WIDTH / frame.shape[1]
+        w, h = self.CAM1_VIDEO_WIDTH, round(frame.shape[0] * k / 2) * 2
+        out = cv2.resize(frame, (w, h), interpolation=cv2.INTER_LINEAR) if k != 1 else frame.copy()   # 받은 화면은 버퍼와 같이 써서 안 고침
+        try:
+            small = self._cam1_frame(clip, ts)
+            if small is None:
+                return out
+            sw, sh = round(w * self.CAM1_SCALE), round(h * self.CAM1_SCALE)
+            small = cv2.resize(small, (sw, sh), interpolation=cv2.INTER_AREA)
+            # 오른쪽 위가 알람 난 사람·차를 가리면 오른쪽 아래와 견줘 덜 가리는 쪽에 넣습니다.
+            box = [v * k for v in (clip["meta"] or {}).get("bbox") or (0, 0, 0, 0)]
+            top = min((round(h * self.CAM1_TOP), h - sh), key=lambda y: max(0, box[2] - max(box[0], w - sw))
+                      * max(0, min(box[3], y + sh) - max(box[1], y)))
+            out[top:top + sh, w - sw:w] = small
+            cv2.rectangle(out, (w - sw, top), (w - 1, top + sh - 1), (255, 255, 255), 2)
+        except Exception as e:
+            if not self.cam1_error_logged:
+                self.cam1_error_logged = True
+                logger.error(f"[VIDEO] {self.ip} 1번 카메라 화면 넣기 실패(영상은 1번 화면 없이 저장): {e}")
+        return out
+
     def _write_entry(self, entry, item):
         """구간에 화면 한 장을 씁니다. 파일은 첫 화면이 올 때 엽니다."""
         frame, infer_line, ts = item
+        if "cam1_pre" in entry["clip"]:
+            frame = self._with_cam1(entry["clip"], frame, ts)
         if entry["state"] is None:
             entry["state"] = self._open_clip(entry["clip"], frame, entry["fps"])
         state = entry["state"]
@@ -14409,6 +14464,8 @@ class Camera:
             self._reader_inference_size = (max(w for w, _ in input_sizes), max(h for _, h in input_sizes))
         self.reader = self._make_reader()
         self.recorder = VideoRecorder(ip)
+        if str(cam_id) == "1":
+            CAM1_RECORDER["rec"] = self.recorder
         self.current_frame_meta = None
         self.speed_track_hist = {}                 # 과속: 움직이는 차량 판정 이력(moving_tracks)
         self.assoc_votes = deque(maxlen=4000)      # 과속: (카메라 시각, 레이더 id, 박스 tid, 박스 클래스) 프레임별 연결 → 이벤트 차량 다수결
